@@ -395,6 +395,26 @@ fn start_inner(app: &AppHandle, id: &str, allow_snapshot: bool) -> R<()> {
         state.pm.system(id, format!("⚠ {}: {}", c.title, c.detail));
     }
 
+    // 0.5 баг-трекер: обновить jar и настройки
+    {
+        let social = app.state::<crate::social::Social>();
+        social.report_active.lock().unwrap().remove(id);
+        if s.report.enabled {
+            match pcm_core::reports::kind_for(&s) {
+                Ok(kind) => {
+                    let lang = state.config.lock().unwrap().language.clone();
+                    match pcm_core::reports::install(&s.dir(), kind).and_then(|_| pcm_core::reports::write_settings(&s, &lang)) {
+                        Ok(()) => {
+                            social.report_active.lock().unwrap().insert(id.to_string());
+                        }
+                        Err(err) => state.pm.system(id, format!("⚠ Баг-трекер: {err}")),
+                    }
+                }
+                Err(why) => state.pm.system(id, format!("⚠ Баг-трекер не поставить: {why}")),
+            }
+        }
+    }
+
     // 1. убрать клиентские моды
     if s.mods.auto_disable_client && s.core.supports_mods() && s.dir().join(mods::ENABLED_DIR).is_dir() {
         match mods::disable_client_mods(&s.dir(), s.core.mod_loader(), &s.mods, s.mods.disable_blacklisted) {
@@ -1812,4 +1832,109 @@ pub async fn remove_server_icon(app: AppHandle, id: String) -> R<Option<String>>
 pub fn save_theme_presets(state: State<AppState>, presets: Vec<pcm_core::config::ThemePreset>) -> R<()> {
     state.config.lock().unwrap().theme_presets = presets.into_iter().take(50).collect();
     state.save()
+}
+
+// ===================================================================== баг-трекер
+
+#[derive(Serialize)]
+pub struct ReportInfo {
+    kind: Option<pcm_core::reports::Kind>,
+    unsupported: String,
+    embedded: bool,
+    installed: bool,
+    settings: pcm_core::reports::ReportSettings,
+    reports: Vec<pcm_core::reports::Report>,
+    restart_needed: bool,
+}
+
+fn report_info_for(state: &AppState, s: &pcm_core::config::ServerEntry, restart_needed: bool) -> ReportInfo {
+    let (kind, unsupported) = match pcm_core::reports::kind_for(s) {
+        Ok(k) => (Some(k), String::new()),
+        Err(e) => (None, e),
+    };
+    let _ = state;
+    ReportInfo {
+        kind,
+        unsupported,
+        embedded: kind.map(|k| !pcm_core::reports::embedded(k).is_empty()).unwrap_or(false),
+        installed: kind.map(|k| pcm_core::reports::installed(&s.dir(), k)).unwrap_or(false),
+        settings: s.report.clone(),
+        reports: pcm_core::reports::list(&s.dir()),
+        restart_needed,
+    }
+}
+
+#[tauri::command]
+pub async fn report_info(app: AppHandle, id: String) -> R<ReportInfo> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        let s = server_of(&state, &id)?;
+        Ok(report_info_for(&state, &s, false))
+    })
+    .await
+}
+
+/// Сохранить настройки баг-трекера: поставить/убрать jar, обновить reports/settings.json
+/// (плагин и мод перечитывают его на лету — кулдаун и права меняются без перезапуска).
+#[tauri::command]
+pub async fn report_save(app: AppHandle, id: String, settings: pcm_core::reports::ReportSettings) -> R<ReportInfo> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        let mut settings = settings;
+        settings.cooldown_sec = settings.cooldown();
+        let s = {
+            let mut c = state.config.lock().unwrap();
+            let srv = c.server_mut(&id).ok_or("сервер не найден")?;
+            srv.report = settings.clone();
+            srv.clone()
+        };
+        state.save()?;
+        let lang = state.config.lock().unwrap().language.clone();
+        let mut restart = false;
+        if let Ok(kind) = pcm_core::reports::kind_for(&s) {
+            let dir = s.dir();
+            if settings.enabled {
+                let changed = pcm_core::reports::install(&dir, kind).map_err(e)?;
+                pcm_core::reports::write_settings(&s, &lang).map_err(e)?;
+                restart = changed && state.pm.is_running(&id);
+                if changed {
+                    journal(&state, &id, if kind == pcm_core::reports::Kind::Plugin { "plugins" } else { "mods" }, "Включён баг-трекер (/report)");
+                }
+            } else if pcm_core::reports::installed(&dir, kind) {
+                pcm_core::reports::uninstall(&dir, kind).map_err(e)?;
+                app.state::<crate::social::Social>().report_active.lock().unwrap().remove(&id);
+                restart = state.pm.is_running(&id);
+                journal(&state, &id, if kind == pcm_core::reports::Kind::Plugin { "plugins" } else { "mods" }, "Выключен баг-трекер");
+            }
+        }
+        Ok(report_info_for(&state, &s, restart))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_status(app: AppHandle, id: String, report: String, status: String, note: String) -> R<()> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        pcm_core::reports::set_status(&server_of(&state, &id)?.dir(), &report, &status, &note).map_err(e)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_delete(app: AppHandle, id: String, report: String) -> R<()> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        pcm_core::reports::delete(&server_of(&state, &id)?.dir(), &report).map_err(e)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_image(app: AppHandle, id: String, report: String) -> R<Option<String>> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        pcm_core::reports::image(&server_of(&state, &id)?.dir(), &report).map_err(e)
+    })
+    .await
 }

@@ -1,0 +1,21 @@
+name: ProtoCoreReport
+version: '${project.version}'
+main: net.protocore.report.ReportPlugin
+api-version: '1.18'
+author: ProtoCore-MCS-Manager
+description: Баг-трекер для игроков. Репорты смотрятся в ProtoCore-MCS-Manager.
+commands:
+  report:
+    description: Открыть меню репорта (баг, отзыв, идея)
+    usage: /report [mute]
+  repo:
+    description: 'Быстрый репорт: /repo <баг|отзыв|идея> <текст>'
+    usage: /repo <баг|отзыв|идея> <текст>
+  pcmreport:
+    description: Служебная команда менеджера
+    permission: protocore.report.admin
+permissions:
+  protocore.report.use:
+    default: true
+  protocore.report.admin:
+    default: op

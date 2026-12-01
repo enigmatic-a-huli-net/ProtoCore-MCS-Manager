@@ -162,6 +162,7 @@ fn alerts(app: &AppHandle) {
 fn tick(app: &AppHandle) {
     crate::social::flush(app);
     crate::social::release_held(app);
+    crate::social::check_reports(app);
     alerts(app);
     let state = app.state::<AppState>();
     let sched = app.state::<Sched>();

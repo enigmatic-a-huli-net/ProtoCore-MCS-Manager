@@ -9,6 +9,7 @@
   import Backups from "./tabs/Backups.svelte";
   import Launch from "./tabs/Launch.svelte";
   import Configs from "./tabs/Configs.svelte";
+  import Reports from "./tabs/Reports.svelte";
   import Schedule from "./tabs/Schedule.svelte";
   import Network from "./tabs/Network.svelte";
   import Players from "./tabs/Players.svelte";
@@ -109,6 +110,7 @@
       { id: "mods", icon: "puzzle", show: supportsMods(server.core) || server.core === "unknown" },
       { id: "plugins", icon: "plug", show: supportsPlugins(server.core) },
       { id: "backups", icon: "archive", show: true },
+      { id: "reports", icon: "alert", show: server.core !== "vanilla" && server.core !== "unknown" },
       { id: "schedule", icon: "restart", show: !simple },
       { id: "optimize", icon: "rocket", show: !simple },
       { id: "launch", icon: "sliders", show: true },
@@ -215,6 +217,7 @@
     {:else if app.tab === "mods"}<Mods {server} />
     {:else if app.tab === "plugins"}<Plugins {server} />
     {:else if app.tab === "backups"}<Backups {server} />
+    {:else if app.tab === "reports"}<Reports {server} />
     {:else if app.tab === "schedule"}<Schedule {server} />
     {:else if app.tab === "optimize"}<Optimize {server} />
     {:else if app.tab === "launch"}<Launch {server} />

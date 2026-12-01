@@ -43,6 +43,7 @@ pub mod secret;
 pub mod sound;
 pub mod process;
 pub mod props;
+pub mod reports;
 pub mod schedule;
 pub mod tps;
 pub mod update;

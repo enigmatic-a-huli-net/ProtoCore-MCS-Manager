@@ -79,6 +79,7 @@ export interface ServerEntry {
   };
   auto_restart: boolean;
   schedule: ScheduleSettings;
+  report: ReportSettings;
 }
 
 export interface ScheduleSettings {
@@ -324,6 +325,11 @@ export const api = {
   serverIcons: () => invoke<Record<string, string>>("server_icons"),
   setServerIcon: (id: string, path: string) => invoke<string | null>("set_server_icon", { id, path }),
   removeServerIcon: (id: string) => invoke<string | null>("remove_server_icon", { id }),
+  reportInfo: (id: string) => invoke<ReportInfo>("report_info", { id }),
+  reportSave: (id: string, settings: ReportSettings) => invoke<ReportInfo>("report_save", { id, settings }),
+  reportStatus: (id: string, report: string, status: string, note: string) => invoke<void>("report_status", { id, report, status, note }),
+  reportDelete: (id: string, report: string) => invoke<void>("report_delete", { id, report }),
+  reportImage: (id: string, report: string) => invoke<string | null>("report_image", { id, report }),
   saveThemePresets: (presets: { name: string; theme: Theme }[]) => invoke<void>("save_theme_presets", { presets }),
   soundTest: (kind: SoundKind, volume: number) => invoke<void>("sound_test", { kind, volume }),
   telegramFindChat: (token: string) => invoke<{ id: string; name: string }>("telegram_find_chat", { token }),
@@ -460,6 +466,16 @@ export interface FileRef {
 export interface PlanItem { title: string; icon_url: string; file: FileRef; reason: "selected" | "dependency" | "update" | "fix"; replaces: string | null }
 export interface Plan { items: PlanItem[]; already: string[]; warnings: string[] }
 
+export interface ReportSettings {
+  enabled: boolean; reminder: boolean; cooldown_sec: number; reminder_to: "all" | "reporters" | "ops"; reminder_text: string;
+  reporters: "all" | "ops" | "list"; reporter_list: string[]; quick: boolean; notify_new: boolean;
+}
+export const DEFAULT_REPORT: ReportSettings = { enabled: false, reminder: true, cooldown_sec: 10, reminder_to: "all", reminder_text: "", reporters: "all", reporter_list: [], quick: true, notify_new: true };
+export interface Report {
+  id: string; time: string; player: string; uuid: string; type: "bug" | "feedback" | "idea"; target: string; target_name: string; text: string;
+  image_url: string; world: string; x: number; y: number; z: number; source: string; status: "new" | "progress" | "done" | "rejected"; note: string; has_image: boolean;
+}
+export interface ReportInfo { kind: "plugin" | "mod" | null; unsupported: string; embedded: boolean; installed: boolean; settings: ReportSettings; reports: Report[]; restart_needed: boolean }
 export interface SoundSettings { enabled: boolean; volume: number; on_start: boolean; on_stop: boolean; on_crash: boolean; on_join: boolean; on_warn: boolean }
 export const DEFAULT_SOUNDS: SoundSettings = { enabled: true, volume: 60, on_start: true, on_stop: false, on_crash: true, on_join: false, on_warn: true };
 export type SoundKind = "start" | "stop" | "crash" | "join" | "warn";

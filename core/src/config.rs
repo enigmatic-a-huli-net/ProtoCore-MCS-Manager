@@ -351,6 +351,8 @@ pub struct ServerEntry {
     /// Перезапускать при падении
     pub auto_restart: bool,
     pub schedule: ScheduleSettings,
+    /// Баг-трекер для игроков (/report)
+    pub report: crate::reports::ReportSettings,
 }
 
 impl Default for ServerEntry {
@@ -368,6 +370,7 @@ impl Default for ServerEntry {
             mods: ModSettings::default(),
             auto_restart: false,
             schedule: ScheduleSettings::default(),
+            report: Default::default(),
         }
     }
 }

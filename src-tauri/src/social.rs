@@ -28,6 +28,74 @@ pub struct Social {
     rate: Mutex<HashMap<String, Vec<Instant>>>,
     /// когда последний раз играли звук по ключу
     sounded: Mutex<HashMap<String, Instant>>,
+    /// баг-трекер: когда последний раз просили плагин показать напоминание
+    last_toast: Mutex<HashMap<String, Instant>>,
+    /// баг-трекер: серверы, где плагин/мод был на месте при запуске
+    pub report_active: Mutex<HashSet<String>>,
+    /// баг-трекер: уже известные репорты (чтобы уведомлять только о новых)
+    seen_reports: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// Ошибка в консоли → плагин баг-трекера показывает игрокам напоминание (не чаще кулдауна).
+fn report_reminder(app: &AppHandle, id: &str, lines: &[LogLine]) {
+    if !lines.iter().any(|l| l.level == pcm_core::process::Level::Error) {
+        return;
+    }
+    let social = app.state::<Social>();
+    if !social.report_active.lock().unwrap().contains(id) {
+        return;
+    }
+    let st = app.state::<AppState>();
+    let Some(r) = st.config.lock().unwrap().server(id).map(|s| s.report.clone()) else { return };
+    if !r.enabled || !r.reminder || st.pm.status(id).status != Status::Running {
+        return;
+    }
+    {
+        let mut m = social.last_toast.lock().unwrap();
+        if m.get(id).is_some_and(|t| t.elapsed() < Duration::from_secs(r.cooldown() as u64)) {
+            return;
+        }
+        m.insert(id.to_string(), Instant::now());
+    }
+    let _ = st.pm.send(id, "pcmreport toast");
+}
+
+/// Новые репорты → уведомление в Telegram/Discord (вызывается планировщиком).
+pub fn check_reports(app: &AppHandle) {
+    let servers: Vec<_> = app.state::<AppState>().config.lock().unwrap().servers.iter().filter(|s| s.report.enabled).cloned().collect();
+    for s in servers {
+        let list = pcm_core::reports::list(&s.dir());
+        let ids: HashSet<String> = list.iter().map(|r| r.id.clone()).collect();
+        let fresh: Vec<_> = {
+            let social = app.state::<Social>();
+            let mut seen = social.seen_reports.lock().unwrap();
+            match seen.get_mut(&s.id) {
+                None => {
+                    // первый просмотр после запуска менеджера — старые не считаем новыми
+                    seen.insert(s.id.clone(), ids);
+                    continue;
+                }
+                Some(known) => {
+                    let f: Vec<_> = list.iter().filter(|r| !known.contains(&r.id)).cloned().collect();
+                    *known = ids;
+                    f
+                }
+            }
+        };
+        if !s.report.notify_new {
+            continue;
+        }
+        for r in fresh.iter().take(5) {
+            let kind = match r.kind.as_str() {
+                "feedback" => "отзыв",
+                "idea" => "идея",
+                _ => "баг",
+            };
+            let about = if r.target_name.is_empty() { String::new() } else { format!(" ({})", r.target_name) };
+            let text: String = r.text.chars().take(300).collect();
+            notify(app, &format!("report:{}", r.id), Duration::from_secs(1), format!("📝 Новый репорт на «{}»: {kind}{about} от {}\n{text}", s.name, r.player));
+        }
+    }
 }
 
 /// Звуковое оповещение (не чаще раза в `every` по одному ключу).
@@ -172,6 +240,7 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
     if is_test(id) {
         return;
     }
+    report_reminder(app, id, lines);
     let mut joined = Vec::new();
     let mut changed = false;
     for l in lines {

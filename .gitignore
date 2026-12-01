@@ -3,3 +3,6 @@
 node_modules
 src-tauri/gen
 *.log
+extras/dist/
+extras/report-plugin/target/
+docs/screenshots/tmp.png
