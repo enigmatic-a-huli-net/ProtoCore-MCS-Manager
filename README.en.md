@@ -106,6 +106,9 @@ The interface is available in Russian and English (Settings → Language). Scree
   CGNAT detection with a tunnel hint.
 - **Notifications** to Telegram and Discord: crash, low TPS, low disk, backup failure.
   Repeats are merged, quiet hours with a morning summary.
+- **Player bug tracker** — `/report` (menu: bug, feedback or idea, mod/plugin, description, screenshot link) and
+  `/repo <type> <text>`. A plugin for Paper/Spigot/hybrids or a server-side mod for NeoForge 1.21.1 is installed
+  automatically; players get a reminder when the console shows an error. Reports with filters and statuses in the Reports tab.
 - **Telegram bot** — `/status`, `/players`, `/run`, `/stop`, `/restart`, `/backup`, `/say`.
   Only admins can control servers; dangerous commands need a button confirmation.
 
