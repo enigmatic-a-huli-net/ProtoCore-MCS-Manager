@@ -38,7 +38,10 @@ for t in "${targets[@]}"; do
   # сетевые сбои при скачивании библиотек бывают — до 3 попыток
   ok=0
   for attempt in 1 2 3; do
-    if (cd "$t" && JAVA_HOME=$jdk "$g" --no-daemon -q build); then ok=1; break; fi
+    # в CI JDK лежат не в стандартных местах — подсказываем Gradle, где искать тулчейны
+    if (cd "$t" && JAVA_HOME=$jdk "$g" --no-daemon -q \
+        -Porg.gradle.java.installations.fromEnv=JAVA_HOME_8_X64,JAVA_HOME_17_X64,JAVA_HOME_21_X64,JAVA_HOME_25_X64 \
+        -Porg.gradle.java.installations.auto-download=false build); then ok=1; break; fi
     echo "--- $t: попытка $attempt не удалась"
     sleep 5
   done

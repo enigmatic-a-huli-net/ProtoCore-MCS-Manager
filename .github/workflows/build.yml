@@ -34,8 +34,10 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          # 17 — Forge 1.16.5; 21 — moddev 1.x; 25 — Fabric Loom и NeoForge 26.x (последняя = по умолчанию)
+          # 8 — компиляция Forge 1.16.5; 17 — его ForgeGradle; 21 — moddev 1.x;
+          # 25 — Fabric Loom и NeoForge 26.x (последняя = по умолчанию)
           java-version: |
+            8
             17
             21
             25
