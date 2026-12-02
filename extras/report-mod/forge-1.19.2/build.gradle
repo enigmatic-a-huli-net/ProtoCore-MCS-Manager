@@ -1,0 +1,29 @@
+// сгенерировано gen-forge.py — правь шаблон, а не этот файл
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev.legacyforge' version '2.0.149'
+}
+
+def shared = new Properties()
+file('../gradle.properties').withInputStream { shared.load(it) }
+version = shared.mod_version
+group = 'net.protocore'
+base { archivesName = 'ProtoCoreReport-forge-1.19.2' }
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.release = 17 }
+
+sourceSets.main.java.srcDirs += ['../common/src/main/java', '../mc/1.19.2']
+
+legacyForge {
+    version = '1.19.2-43.2.0'
+    mods {
+        protocore_report { sourceSet sourceSets.main }
+    }
+}
+
+processResources {
+    def props = [version: project.version, loader_range: '[43,)', mc_range: '[1.19,1.20)']
+    inputs.properties props
+    filesMatching('META-INF/mods.toml') { expand props }
+}

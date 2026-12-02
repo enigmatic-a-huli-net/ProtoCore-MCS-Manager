@@ -150,9 +150,17 @@ fn re_leave() -> &'static Regex {
 /// Определяет уровень строки лога по типичным форматам log4j.
 pub fn detect_level(s: &str) -> Level {
     let head: String = s.chars().take(160).collect();
-    if head.contains("/ERROR]") || head.contains("[ERROR]") || head.contains("/FATAL]") || head.contains(" ERROR ") {
+    // Уровень ищем только в префиксе до первого "]: " — иначе сообщение
+    // игрока «<Steve> ERROR лол» считалось бы ошибкой сервера.
+    let prefix = head.find("]: ").map(|i| &head[..=i]).unwrap_or(&head);
+    let has = |lvl: &str| {
+        [format!("/{lvl}]"), format!("[{lvl}]"), format!(" {lvl}]"), format!(" {lvl} ")]
+            .iter()
+            .any(|p| prefix.contains(p.as_str()))
+    };
+    if has("ERROR") || has("FATAL") || has("SEVERE") {
         Level::Error
-    } else if head.contains("/WARN]") || head.contains("[WARN]") || head.contains(" WARN ") {
+    } else if has("WARN") || has("WARNING") {
         Level::Warn
     } else if s.starts_with("\tat ") || s.starts_with("Caused by:") || s.starts_with("Exception in thread") || is_exception_head(s) {
         Level::Error
@@ -684,6 +692,13 @@ mod tests {
         assert_eq!(detect_level("[12:00:00] [main/ERROR] [x]: bad"), Level::Error);
         assert_eq!(detect_level("\tat net.minecraft.Foo.bar(Foo.java:1)"), Level::Error);
         assert_eq!(detect_level("[12:00:00] [Server thread/INFO]: ok"), Level::Info);
+        // Paper/Spigot: "[время УРОВЕНЬ]:"
+        assert_eq!(detect_level("[12:00:00 ERROR]: Could not pass event"), Level::Error);
+        assert_eq!(detect_level("[12:00:00 WARN]: Can't keep up!"), Level::Warn);
+        // слово ERROR в чате/say — не ошибка сервера
+        assert_eq!(detect_level("[12:00:00] [Server thread/INFO] [minecraft/MinecraftServer]: <Steve> ERROR лол"), Level::Info);
+        assert_eq!(detect_level("[12:00:00 INFO]: [Server] [ERROR] test"), Level::Info);
+        assert_eq!(detect_level("[12:00:00] [Worker-Main-3/ERROR] [minecraft/ServerFunctionLibrary]: Failed to load function pcmtest:boom"), Level::Error);
     }
 
     struct Sink(Mutex<Vec<String>>, Mutex<Vec<ExitInfo>>);

@@ -1,0 +1,20 @@
+modLoader = "javafml"
+loaderVersion = "${loader_range}"
+license = "MIT"
+
+[[mods]]
+modId = "protocore_report"
+version = "${version}"
+displayName = "ProtoCore Report"
+description = '''
+Баг-трекер для сервера: /report и /repo. Ставится только на сервер — игрокам ничего скачивать не нужно.
+Репорты смотрятся в ProtoCore-MCS-Manager.
+'''
+authors = "ProtoCore-MCS-Manager"
+
+[[dependencies.protocore_report]]
+modId = "minecraft"
+mandatory = true
+versionRange = "${mc_range}"
+ordering = "NONE"
+side = "SERVER"

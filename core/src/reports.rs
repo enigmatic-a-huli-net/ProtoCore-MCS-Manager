@@ -1,4 +1,4 @@
-//! Баг-трекер: плагин (Paper/Spigot/гибриды) или серверный мод (NeoForge 1.21.1),
+//! Баг-трекер: плагин (Paper/Spigot) или серверный мод (Forge, NeoForge, Fabric, гибриды),
 //! который принимает от игроков /report и /repo и пишет их в папку `reports/` сервера.
 //! Здесь — установка jar, файл настроек для них, чтение и обработка репортов.
 
@@ -10,13 +10,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::ServerEntry;
-use crate::detect::CoreKind;
+use crate::detect::{CoreKind, ModLoader};
 use crate::{Error, Result};
 
-pub const PLUGIN_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ProtoCoreReport.jar"));
-pub const MOD_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ProtoCoreReport-neoforge.jar"));
+mod jars {
+    include!(concat!(env!("OUT_DIR"), "/embedded_jars.rs"));
+}
+
 const PLUGIN_FILE: &str = "ProtoCoreReport.jar";
-const MOD_FILE: &str = "ProtoCoreReport-neoforge-1.21.1.jar";
+/// Имя, под которым мод лежит в mods/ (одно для всех версий — проще заменять).
+const MOD_FILE: &str = "ProtoCoreReport-mod.jar";
+/// Строка, которую мод/плагин пишет в лог, когда загрузился.
+pub const READY_MARK: &str = "[ProtoCore Report] ready";
 
 pub const MIN_COOLDOWN: u32 = 3;
 /// Кулдаун напоминания — не больше 2 минут
@@ -39,6 +44,8 @@ pub struct ReportSettings {
     pub quick: bool,
     /// Уведомлять о новых репортах (Telegram/Discord)
     pub notify_new: bool,
+    /// Версии Minecraft, на которых сборка мода не запустилась (менеджер её откатил)
+    pub incompatible: Vec<String>,
 }
 
 impl Default for ReportSettings {
@@ -53,6 +60,7 @@ impl Default for ReportSettings {
             reporter_list: vec![],
             quick: true,
             notify_new: true,
+            incompatible: vec![],
         }
     }
 }
@@ -70,31 +78,164 @@ pub enum Kind {
     Mod,
 }
 
+/// Сборка мода: загрузчик и диапазон версий Minecraft [min, max).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Build {
+    pub loader: ModLoader,
+    pub min: &'static str,
+    pub max: Option<&'static str>,
+    /// Версия, под которую собрана (часть имени файла)
+    pub label: &'static str,
+}
+
+impl Build {
+    pub fn file(&self) -> String {
+        let l = match self.loader {
+            ModLoader::Forge => "forge",
+            ModLoader::NeoForge => "neoforge",
+            ModLoader::Fabric | ModLoader::Quilt => "fabric",
+        };
+        format!("ProtoCoreReport-{l}-{}.jar", self.label)
+    }
+}
+
+const fn b(loader: ModLoader, min: &'static str, max: Option<&'static str>, label: &'static str) -> Build {
+    Build { loader, min, max, label }
+}
+
+use ModLoader::{Fabric, Forge, NeoForge};
+
+/// Все сборки мода. Диапазон — от своей версии до следующей сборки: на промежуточных
+/// версиях ставится ближайшая младшая сборка (если не заработает — менеджер её откатит).
+pub const BUILDS: &[Build] = &[
+    b(Forge, "1.16", Some("1.18"), "1.16.5"),
+    b(Forge, "1.18", Some("1.19"), "1.18.2"),
+    b(Forge, "1.19", Some("1.20"), "1.19.2"),
+    b(Forge, "1.20", None, "1.20.1"),
+    b(NeoForge, "1.20.2", Some("1.21.11"), "1.21.1"),
+    b(NeoForge, "1.21.11", Some("26.1"), "1.21.11"),
+    b(NeoForge, "26.1", Some("26.2"), "26.1"),
+    b(NeoForge, "26.2", Some("26.3"), "26.2"),
+    b(NeoForge, "26.3", None, "26.3"),
+    b(Fabric, "1.16", Some("1.18"), "1.16.5"),
+    b(Fabric, "1.18", Some("1.19"), "1.18.2"),
+    b(Fabric, "1.19", Some("1.20"), "1.19.2"),
+    b(Fabric, "1.20", Some("1.21"), "1.20.1"),
+    b(Fabric, "1.21", Some("1.21.11"), "1.21.1"),
+    b(Fabric, "1.21.11", Some("26.1"), "1.21.11"),
+    b(Fabric, "26.1", Some("26.2"), "26.1"),
+    b(Fabric, "26.2", Some("26.3"), "26.2"),
+    b(Fabric, "26.3", None, "26.3"),
+];
+
+/// Числа версии: "1.21.1" → [1,21,1], "26.4-pre-3" → [26,4].
+pub fn ver(v: &str) -> Option<Vec<u32>> {
+    let core: String = v.trim().chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let parts: Vec<u32> = core.split('.').filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(parts)
+}
+
+fn cmp_ver(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Что и как ставить на этот сервер.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub kind: Kind,
+    /// Для мода — выбранная сборка
+    pub build: Option<Build>,
+    /// false — точной сборки под эту версию нет, ставится ближайшая
+    pub exact: bool,
+}
+
+fn embedded_file(name: &str) -> &'static [u8] {
+    jars::EMBEDDED.iter().find(|(n, _)| *n == name).map(|(_, b)| *b).unwrap_or(&[])
+}
+
+/// Подобрать сборку мода под загрузчик и версию (без учёта того, что встроено).
+pub fn pick_build(loader: ModLoader, mc: &str) -> Option<(Build, bool)> {
+    let loader = if loader == ModLoader::Quilt { Fabric } else { loader };
+    let v = ver(mc)?;
+    // NeoForge 1.20.1 — это ещё Forge (net.minecraftforge), ему подходит сборка Forge
+    let loader = if loader == NeoForge && cmp_ver(&v, &[1, 20, 2]).is_lt() { Forge } else { loader };
+    let all: Vec<&Build> = BUILDS.iter().filter(|b| b.loader == loader).collect();
+    let min_of = |b: &Build| ver(b.min).unwrap();
+    if let Some(b) = all.iter().find(|b| {
+        cmp_ver(&min_of(b), &v).is_le() && b.max.map(|m| cmp_ver(&v, &ver(m).unwrap()).is_lt()).unwrap_or(true)
+    }) {
+        return Some((**b, true));
+    }
+    // ниже самой старой сборки — ближайшая старшая
+    all.iter().min_by(|a, b| cmp_ver(&min_of(a), &min_of(b))).map(|b| (**b, false))
+}
+
 /// Чем ставить баг-трекер на этот сервер (или почему нельзя).
-pub fn kind_for(s: &ServerEntry) -> std::result::Result<Kind, String> {
+pub fn choose(s: &ServerEntry) -> std::result::Result<Choice, String> {
+    // гибриды (Youer, Mohist, Arclight) — модом: так работает тост и не мешает Bukkit-прослойка
+    if let Some(loader) = s.core.mod_loader() {
+        let mc = s.mc_version.trim();
+        if mc.is_empty() {
+            return Err("версия Minecraft сервера не определена — укажи её в настройках сервера".into());
+        }
+        if s.report.incompatible.iter().any(|v| v == mc) {
+            return Err(format!(
+                "мод баг-трекера не запустился на Minecraft {mc}, менеджер его откатил. Нажми «Попробовать снова», если обновил ядро"
+            ));
+        }
+        let Some((build, exact)) = pick_build(loader, mc) else {
+            return Err(format!("не удалось разобрать версию Minecraft «{mc}»"));
+        };
+        let exact = exact && build_in_line(&build, mc);
+        return Ok(Choice { kind: Kind::Mod, build: Some(build), exact });
+    }
     if s.core.supports_plugins() {
-        return Ok(Kind::Plugin);
+        return Ok(Choice { kind: Kind::Plugin, build: None, exact: true });
     }
     match s.core {
-        CoreKind::NeoForge => {
-            let v = s.mc_version.trim();
-            if v == "1.21" || v == "1.21.1" {
-                Ok(Kind::Mod)
-            } else {
-                Err(format!("мод баг-трекера пока есть только для NeoForge 1.21.1, а здесь Minecraft {v}"))
-            }
-        }
-        CoreKind::Fabric | CoreKind::Quilt => Err("для Fabric/Quilt баг-трекера пока нет".into()),
-        CoreKind::Forge => Err("для Forge баг-трекера пока нет".into()),
         CoreKind::Vanilla => Err("на ванильном сервере нет ни плагинов, ни модов — баг-трекер поставить некуда".into()),
         _ => Err("ядро сервера не определено".into()),
     }
 }
 
-pub fn embedded(kind: Kind) -> &'static [u8] {
-    match kind {
-        Kind::Plugin => PLUGIN_JAR,
-        Kind::Mod => MOD_JAR,
+/// Под эту ли версию собрана сборка: та же линейка (1.20.x до своей версии включительно,
+/// 1.21.11 отдельно от 1.21.1; у версий 26+ — те же два первых числа).
+fn build_in_line(b: &Build, mc: &str) -> bool {
+    let (Some(l), Some(v)) = (ver(b.label), ver(mc)) else { return false };
+    if l[..2] != v[..2] {
+        return false;
+    }
+    if l[0] >= 26 {
+        return true;
+    }
+    let (lp, vp) = (l.get(2).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0));
+    if lp >= 11 {
+        vp >= 11
+    } else {
+        vp <= lp
+    }
+}
+
+pub fn kind_for(s: &ServerEntry) -> std::result::Result<Kind, String> {
+    choose(s).map(|c| c.kind)
+}
+
+/// Файл jar для выбора (пусто — эта сборка не встроена в менеджер).
+pub fn embedded_choice(c: &Choice) -> &'static [u8] {
+    match (c.kind, c.build) {
+        (Kind::Plugin, _) => embedded_file(PLUGIN_FILE),
+        (Kind::Mod, Some(b)) => embedded_file(&b.file()),
+        (Kind::Mod, None) => &[],
     }
 }
 
@@ -109,15 +250,42 @@ pub fn installed(dir: &Path, kind: Kind) -> bool {
     jar_path(dir, kind).is_file()
 }
 
+/// Старые файлы баг-трекера в mods/ (имена прежних версий), кроме текущего.
+fn stale_mod_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir.join("mods")) else { return vec![] };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            n.starts_with("ProtoCoreReport") && n.ends_with(".jar") && n != MOD_FILE
+        })
+        .collect()
+}
+
 /// Поставить или обновить jar. Возвращает true, если файл изменился (нужен перезапуск).
-pub fn install(dir: &Path, kind: Kind) -> Result<bool> {
-    let bytes = embedded(kind);
+/// На гибриде заодно убирает плагин прошлой версии менеджера, чтобы /report не было дважды.
+pub fn install(dir: &Path, c: &Choice) -> Result<bool> {
+    let bytes = embedded_choice(c);
     if bytes.is_empty() {
-        return Err(Error::other("баг-трекер не встроен в эту сборку менеджера"));
+        return Err(Error::other(match c.build {
+            Some(b) => format!("сборка мода {} не встроена в эту версию менеджера", b.file()),
+            None => "баг-трекер не встроен в эту сборку менеджера".into(),
+        }));
     }
-    let p = jar_path(dir, kind);
+    let mut changed = false;
+    if c.kind == Kind::Mod {
+        for p in stale_mod_files(dir) {
+            let _ = fs::remove_file(&p);
+            changed = true;
+        }
+        if installed(dir, Kind::Plugin) {
+            uninstall(dir, Kind::Plugin)?;
+            changed = true;
+        }
+    }
+    let p = jar_path(dir, c.kind);
     if fs::read(&p).map(|b| b == bytes).unwrap_or(false) {
-        return Ok(false);
+        return Ok(changed);
     }
     fs::create_dir_all(p.parent().unwrap())?;
     let tmp = p.with_extension("jar.pcm-tmp");
@@ -128,18 +296,33 @@ pub fn install(dir: &Path, kind: Kind) -> Result<bool> {
 
 /// Выключить: jar уходит в *_disabled/ (ничего не удаляется), репорты остаются.
 pub fn uninstall(dir: &Path, kind: Kind) -> Result<()> {
-    let p = jar_path(dir, kind);
-    if p.is_file() {
-        let to = dir.join(match kind {
-            Kind::Plugin => "plugins_disabled",
-            Kind::Mod => crate::mods::DISABLED_DIR,
-        });
-        fs::create_dir_all(&to)?;
-        let dst = to.join(p.file_name().unwrap());
-        let _ = fs::remove_file(&dst);
-        fs::rename(&p, &dst)?;
+    let mut files = vec![jar_path(dir, kind)];
+    if kind == Kind::Mod {
+        files.extend(stale_mod_files(dir));
+    }
+    for p in files {
+        if p.is_file() {
+            let to = dir.join(match kind {
+                Kind::Plugin => "plugins_disabled",
+                Kind::Mod => crate::mods::DISABLED_DIR,
+            });
+            fs::create_dir_all(&to)?;
+            let dst = to.join(p.file_name().unwrap());
+            let _ = fs::remove_file(&dst);
+            fs::rename(&p, &dst)?;
+        }
     }
     Ok(())
+}
+
+/// Сервер упал при запуске: виноват ли мод баг-трекера?
+pub fn blamed(log: &str) -> bool {
+    log.lines().any(|l| {
+        let low = l.to_lowercase();
+        low.contains("at net.protocore.report.")
+            || ((low.contains("protocore_report") || low.contains("protocore report") || low.contains("protocorereport"))
+                && ["error", "fail", "exception", "requires", "depends", "incompatible", "missing", "crash"].iter().any(|w| low.contains(w)))
+    })
 }
 
 pub fn reports_dir(dir: &Path) -> PathBuf {
@@ -348,16 +531,43 @@ mod tests {
         let mut s = ServerEntry { core: CoreKind::Paper, ..Default::default() };
         assert_eq!(kind_for(&s), Ok(Kind::Plugin));
         s.core = CoreKind::Youer;
-        assert_eq!(kind_for(&s), Ok(Kind::Plugin), "гибрид — плагином");
-        s.core = CoreKind::NeoForge;
         s.mc_version = "1.21.1".into();
-        assert_eq!(kind_for(&s), Ok(Kind::Mod));
-        s.mc_version = "1.20.1".into();
+        assert_eq!(kind_for(&s), Ok(Kind::Mod), "гибрид — модом");
+        s.core = CoreKind::NeoForge;
+        let c = choose(&s).unwrap();
+        assert_eq!((c.build.unwrap().file(), c.exact), ("ProtoCoreReport-neoforge-1.21.1.jar".to_string(), true));
+        s.report.incompatible = vec!["1.21.1".into()];
+        assert!(kind_for(&s).is_err(), "откатили — больше не ставим");
+        s.report.incompatible.clear();
+        s.mc_version = String::new();
         assert!(kind_for(&s).is_err());
         s.core = CoreKind::Vanilla;
         assert!(kind_for(&s).is_err());
         let r = ReportSettings { cooldown_sec: 999, ..Default::default() };
         assert_eq!(r.cooldown(), 120);
+    }
+
+    #[test]
+    fn pick() {
+        let f = |l, v| pick_build(l, v).map(|(b, e)| (b.file(), e && build_in_line(&b, v)));
+        let s = |x: &str, e| Some((x.to_string(), e));
+        assert_eq!(f(NeoForge, "1.21.1"), s("ProtoCoreReport-neoforge-1.21.1.jar", true));
+        assert_eq!(f(NeoForge, "1.21.4"), s("ProtoCoreReport-neoforge-1.21.1.jar", false));
+        assert_eq!(f(NeoForge, "1.21.11"), s("ProtoCoreReport-neoforge-1.21.11.jar", true));
+        assert_eq!(f(NeoForge, "26.1.2"), s("ProtoCoreReport-neoforge-26.1.jar", true));
+        assert_eq!(f(NeoForge, "26.3.1"), s("ProtoCoreReport-neoforge-26.3.jar", true));
+        assert_eq!(f(NeoForge, "27.1"), s("ProtoCoreReport-neoforge-26.3.jar", false));
+        assert_eq!(f(NeoForge, "1.20.1"), s("ProtoCoreReport-forge-1.20.1.jar", true), "NeoForge 1.20.1 = Forge");
+        assert_eq!(f(Forge, "1.20.1"), s("ProtoCoreReport-forge-1.20.1.jar", true));
+        assert_eq!(f(Forge, "1.21.1"), s("ProtoCoreReport-forge-1.20.1.jar", false));
+        assert_eq!(f(Forge, "1.19.4"), s("ProtoCoreReport-forge-1.19.2.jar", false));
+        assert_eq!(f(Forge, "1.12.2"), s("ProtoCoreReport-forge-1.16.5.jar", false));
+        assert_eq!(f(Fabric, "1.20.4"), s("ProtoCoreReport-fabric-1.20.1.jar", false));
+        assert_eq!(f(ModLoader::Quilt, "1.20.1"), s("ProtoCoreReport-fabric-1.20.1.jar", true));
+        assert_eq!(f(Fabric, "26.4-pre-3"), s("ProtoCoreReport-fabric-26.3.jar", false));
+        assert!(blamed("\tat net.protocore.report.ReportMod.<init>(ReportMod.java:20)"));
+        assert!(blamed("Mod protocore_report requires fabric-api 0.92 or later"));
+        assert!(!blamed("[main/INFO]: - protocore_report 2.0.0"));
     }
 
     #[test]

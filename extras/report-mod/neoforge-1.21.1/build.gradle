@@ -1,0 +1,37 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.149'
+}
+
+// общая версия всех сборок: ../gradle.properties
+def shared = new Properties()
+file('../gradle.properties').withInputStream { shared.load(it) }
+version = shared.mod_version
+group = 'net.protocore'
+base { archivesName = 'ProtoCoreReport-neoforge-1.21.1' }
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+sourceSets.main.java.srcDirs += ['../common/src/main/java', '../mc/1.21.1']
+
+neoForge {
+    // собираем против ранней 21.1 — мод работает на всех 21.1.x
+    version = '21.1.77'
+    mods {
+        protocore_report { sourceSet sourceSets.main }
+    }
+    runs {
+        server {
+            server()
+            gameDirectory = project.file('run')
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+processResources {
+    def props = [version: project.version, neo_range: '[20.2,)', mc_range: '[1.21,1.21.11)']
+    inputs.properties props
+    filesMatching('META-INF/neoforge.mods.toml') { expand props }
+}

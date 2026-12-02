@@ -98,6 +98,8 @@ public final class ReportPlugin extends JavaPlugin implements Listener {
         getServer().getScheduler().runTaskTimerAsynchronously(this, () -> settings.reloadIfChanged(settingsFile()), 100L, 100L);
         // брошенные на полпути репорты (игрок ушёл писать и забыл) — через 10 минут забываем
         getServer().getScheduler().runTaskTimer(this, () -> sessions.values().removeIf(s -> System.currentTimeMillis() - s.started > 600_000L), 1200L, 1200L);
+        // эту строку ищет менеджер: плагин загрузился и /report работает
+        getLogger().info("[ProtoCore Report] ready");
     }
 
     @Override

@@ -1,0 +1,37 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.149'
+}
+
+// общая версия всех сборок: ../gradle.properties
+def shared = new Properties()
+file('../gradle.properties').withInputStream { shared.load(it) }
+version = shared.mod_version
+group = 'net.protocore'
+base { archivesName = 'ProtoCoreReport-neoforge-26.3' }
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+
+sourceSets.main.java.srcDirs += ['../common/src/main/java', '../mc/26.3']
+
+neoForge {
+    // собираем против ранней версии линейки
+    version = '26.3.0.118'
+    mods {
+        protocore_report { sourceSet sourceSets.main }
+    }
+    runs {
+        server {
+            server()
+            gameDirectory = project.file('run')
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
+processResources {
+    def props = [version: project.version, neo_range: '[26.3,)', mc_range: '[26.3,)']
+    inputs.properties props
+    filesMatching('META-INF/neoforge.mods.toml') { expand props }
+}

@@ -30,7 +30,7 @@ pub struct Social {
     sounded: Mutex<HashMap<String, Instant>>,
     /// баг-трекер: когда последний раз просили плагин показать напоминание
     last_toast: Mutex<HashMap<String, Instant>>,
-    /// баг-трекер: серверы, где плагин/мод был на месте при запуске
+    /// баг-трекер: серверы, где плагин/мод написал в лог, что загрузился
     pub report_active: Mutex<HashSet<String>>,
     /// баг-трекер: уже известные репорты (чтобы уведомлять только о новых)
     seen_reports: Mutex<HashMap<String, HashSet<String>>>,
@@ -240,6 +240,9 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
     if is_test(id) {
         return;
     }
+    if lines.iter().any(|l| l.text.contains(pcm_core::reports::READY_MARK)) {
+        app.state::<Social>().report_active.lock().unwrap().insert(id.to_string());
+    }
     report_reminder(app, id, lines);
     let mut joined = Vec::new();
     let mut changed = false;
@@ -272,11 +275,36 @@ pub fn on_status(app: &AppHandle, id: &str, info: &StatusInfo) {
     let prev = app.state::<Social>().last_status.lock().unwrap().insert(id.to_string(), info.status);
     if info.status == Status::Running && prev != Some(Status::Running) {
         sound(app, pcm_core::sound::Sound::Start, &format!("start:{id}"), Duration::from_secs(5));
+        check_report_loaded(app, id);
         let s = app.state::<AppState>().config.lock().unwrap().notify.clone();
         if s.on_start {
             notify(app, &format!("start:{id}"), Duration::from_secs(30), format!("✅ «{}» запущен", server_name(app, id)));
         }
     }
+}
+
+/// Через полминуты после запуска: баг-трекер включён и стоит, но так и не отметился в логе —
+/// значит, мод/плагин не загрузился (например, на Fabric нет Fabric API).
+fn check_report_loaded(app: &AppHandle, id: &str) {
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(30));
+        let st = app.state::<AppState>();
+        let Some(s) = st.config.lock().unwrap().server(&id).cloned() else { return };
+        if !s.report.enabled || st.pm.status(&id).status != Status::Running {
+            return;
+        }
+        let Ok(kind) = pcm_core::reports::kind_for(&s) else { return };
+        if !pcm_core::reports::installed(&s.dir(), kind) || app.state::<Social>().report_active.lock().unwrap().contains(&id) {
+            return;
+        }
+        let hint = if matches!(s.core, pcm_core::detect::CoreKind::Fabric | pcm_core::detect::CoreKind::Quilt) {
+            " Для Fabric нужен мод Fabric API — поставь его на вкладке «Моды»."
+        } else {
+            ""
+        };
+        st.pm.system(&id, format!("⚠ Баг-трекер не загрузился: команды /report на сервере нет.{hint} Подробности — во вкладке «Диагностика»"));
+    });
 }
 
 pub fn on_exit(app: &AppHandle, id: &str, info: &ExitInfo) {

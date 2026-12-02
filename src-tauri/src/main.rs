@@ -230,6 +230,7 @@ fn main() {
             commands::save_theme_presets,
             commands::report_info,
             commands::report_save,
+            commands::report_retry,
             commands::report_status,
             commands::report_delete,
             commands::report_image,

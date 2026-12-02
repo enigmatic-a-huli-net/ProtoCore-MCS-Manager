@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "net.protocore.report.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "server": ["ChatMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

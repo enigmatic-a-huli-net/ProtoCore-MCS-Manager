@@ -116,6 +116,35 @@ fn on_crash(app: AppHandle, id: String, info: ExitInfo) {
         let state = app.state::<AppState>();
         let Some(server) = state.config.lock().unwrap().server(&id).cloned() else { return };
 
+        // ---------- баг-трекер: сборка мода не подошла к версии — откатить и запустить без неё
+        if server.report.enabled && !info.reached_running {
+            let console: String = state.pm.log_buffer(&id, 0).iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+            let since = std::time::SystemTime::now() - Duration::from_secs(info.uptime + 15);
+            let (text, _, _) = pcm_core::analyze::gather(&server.dir(), &console, Some(since));
+            if pcm_core::reports::blamed(&text) && pcm_core::reports::installed(&server.dir(), pcm_core::reports::Kind::Mod) {
+                let _ = pcm_core::reports::uninstall(&server.dir(), pcm_core::reports::Kind::Mod);
+                let mc = server.mc_version.trim().to_string();
+                {
+                    let mut c = state.config.lock().unwrap();
+                    if let Some(s) = c.server_mut(&id) {
+                        if !s.report.incompatible.contains(&mc) {
+                            s.report.incompatible.push(mc.clone());
+                        }
+                    }
+                }
+                let _ = state.save();
+                state.pm.system(&id, format!("🧪 Мод баг-трекера не подошёл к Minecraft {mc} — убран, запускаю сервер без него через 3 секунды"));
+                crate::commands::journal(&state, &id, "mods", format!("Баг-трекер откатан: сборка не запустилась на {mc}"));
+                std::thread::sleep(Duration::from_secs(3));
+                if !state.pm.is_running(&id) {
+                    if let Err(e) = crate::commands::start_blocking(&app, &id, false) {
+                        state.pm.system(&id, format!("✖ Запуск не удался: {e}"));
+                    }
+                }
+                return;
+            }
+        }
+
         // ---------- автокарантин
         if server.mods.auto_quarantine && server.core.supports_mods() {
             let rounds = {

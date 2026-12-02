@@ -49,6 +49,14 @@
     }
   }
 
+  async function retry() {
+    try {
+      info = await api.reportRetry(server.id);
+    } catch (e) {
+      fail(e);
+    }
+  }
+
   const reports = $derived(info?.reports ?? []);
   const targets = $derived([...new Map(reports.filter((r) => r.target).map((r) => [r.target, r.target_name || r.target])).entries()].sort((a, b) => a[1].localeCompare(b[1])));
   const shown = $derived(
@@ -125,10 +133,13 @@
       <Icon name="chevron" size={13} />
       <h3>{t("rp.settings")}</h3>
       {#if info?.settings.enabled}
-        {#if info.restart_needed || (info.kind && !info.installed)}
+        {#if !info.kind}
+          <span class="chip warn">{t("rp.notInstalled")}</span>
+        {:else if info.restart_needed || !info.installed}
           <span class="chip warn">{t("rp.needRestart")}</span>
         {:else}
           <span class="chip ok">{t("rp.on", { kind: info.kind === "mod" ? t("rp.mod") : t("rp.plugin") })}</span>
+          {#if info.active}<span class="chip ok">{t("rp.active")}</span>{/if}
         {/if}
       {:else}
         <span class="chip">{t("rp.off")}</span>
@@ -140,8 +151,13 @@
     {#if showSettings}
       {#if info && !info.kind}
         <p class="warnline small">{info.unsupported}</p>
+        {#if info.can_retry}
+          <p><button class="btn small" onclick={retry}>{t("rp.retry")}</button> <Hint text={t("rp.retryHint")} /></p>
+        {/if}
       {:else}
-        <p class="muted small">{info?.kind === "mod" ? t("rp.aboutMod") : t("rp.aboutPlugin")}</p>
+        <p class="muted small">{info?.kind === "mod" ? t("rp.aboutMod", { build: info?.build ?? "" }) : t("rp.aboutPlugin")}</p>
+        {#if info && info.kind === "mod" && !info.exact}<p class="warnline small">{t("rp.approx", { build: info.build })}</p>{/if}
+        {#if info && info.settings.enabled && info.installed && !info.active && status(server.id).status === "running"}<p class="warnline small">{t("rp.notActive")}</p>{/if}
         {#if info && info.kind && !info.embedded}<p class="warnline small">{t("rp.notEmbedded")}</p>{/if}
         <label class="check"><input type="checkbox" bind:checked={form.enabled} />{t("rp.enable")}</label>
         {#if form.enabled}

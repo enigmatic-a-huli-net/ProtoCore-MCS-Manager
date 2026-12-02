@@ -1,0 +1,52 @@
+package net.protocore.report;
+
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.RegisterCommandsEvent;
+import net.minecraftforge.event.ServerChatEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import net.protocore.report.core.Commands;
+import net.protocore.report.mc.Mc;
+//@@IMPORTS@@
+
+/** Баг-трекер ProtoCore — Forge. Только сервер: игрокам ничего ставить не нужно. */
+@Mod("protocore_report")
+public final class ReportForge {
+    private final Mc mc = new Mc();
+
+    public ReportForge() {
+        MinecraftForge.EVENT_BUS.register(this);
+        //@@DISPLAYTEST@@
+    }
+
+    @SubscribeEvent
+    public void onStarted(/*@@STARTED@@*/ e) {
+        mc.started(e.getServer());
+    }
+
+    @SubscribeEvent
+    public void onTick(TickEvent.ServerTickEvent e) {
+        if (e.phase == TickEvent.Phase.END) {
+            mc.tick();
+        }
+    }
+
+    @SubscribeEvent
+    public void onLogout(PlayerEvent.PlayerLoggedOutEvent e) {
+        mc.core.logout(e./*@@ENTITY@@*/().getUUID());
+    }
+
+    @SubscribeEvent
+    public void onCommands(RegisterCommandsEvent e) {
+        Commands.register(e.getDispatcher(), mc.core, mc::player, Mc::admin);
+    }
+
+    @SubscribeEvent
+    public void onChat(ServerChatEvent e) {
+        if (mc.core.chat(mc.player(e.getPlayer()), e./*@@CHATTEXT@@*/())) {
+            e.setCanceled(true);
+        }
+    }
+}

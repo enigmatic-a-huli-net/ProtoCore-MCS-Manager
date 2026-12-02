@@ -395,17 +395,26 @@ fn start_inner(app: &AppHandle, id: &str, allow_snapshot: bool) -> R<()> {
         state.pm.system(id, format!("⚠ {}: {}", c.title, c.detail));
     }
 
-    // 0.5 баг-трекер: обновить jar и настройки
+    // 0.5 баг-трекер: обновить jar и настройки. «Активным» (напоминания) он станет,
+    // когда мод/плагин напишет в лог, что загрузился (см. social::on_log).
     {
         let social = app.state::<crate::social::Social>();
         social.report_active.lock().unwrap().remove(id);
         if s.report.enabled {
-            match pcm_core::reports::kind_for(&s) {
-                Ok(kind) => {
+            match pcm_core::reports::choose(&s) {
+                Ok(choice) => {
                     let lang = state.config.lock().unwrap().language.clone();
-                    match pcm_core::reports::install(&s.dir(), kind).and_then(|_| pcm_core::reports::write_settings(&s, &lang)) {
+                    match pcm_core::reports::install(&s.dir(), &choice).and_then(|_| pcm_core::reports::write_settings(&s, &lang)) {
                         Ok(()) => {
-                            social.report_active.lock().unwrap().insert(id.to_string());
+                            if let (Some(b), false) = (choice.build, choice.exact) {
+                                state.pm.system(
+                                    id,
+                                    format!(
+                                        "ℹ Баг-трекер: точной сборки под Minecraft {} нет — ставлю ближайшую ({}). Если сервер с ней не запустится, менеджер уберёт её сам",
+                                        s.mc_version, b.label
+                                    ),
+                                );
+                            }
                         }
                         Err(err) => state.pm.system(id, format!("⚠ Баг-трекер: {err}")),
                     }
@@ -1842,22 +1851,45 @@ pub struct ReportInfo {
     unsupported: String,
     embedded: bool,
     installed: bool,
+    /// Какая сборка мода выбрана («NeoForge 1.21.1»), пусто для плагина
+    build: String,
+    /// false — точной сборки нет, ставится ближайшая
+    exact: bool,
+    /// Мод откатывали на этой версии — можно попробовать снова
+    can_retry: bool,
+    /// Мод/плагин написал в лог, что загрузился (сервер запущен)
+    active: bool,
     settings: pcm_core::reports::ReportSettings,
     reports: Vec<pcm_core::reports::Report>,
     restart_needed: bool,
 }
 
-fn report_info_for(state: &AppState, s: &pcm_core::config::ServerEntry, restart_needed: bool) -> ReportInfo {
-    let (kind, unsupported) = match pcm_core::reports::kind_for(s) {
-        Ok(k) => (Some(k), String::new()),
-        Err(e) => (None, e),
+fn report_info_for(app: &AppHandle, s: &pcm_core::config::ServerEntry, restart_needed: bool) -> ReportInfo {
+    let choice = pcm_core::reports::choose(s);
+    let (kind, unsupported) = match &choice {
+        Ok(c) => (Some(c.kind), String::new()),
+        Err(e) => (None, e.clone()),
     };
-    let _ = state;
+    let build = match &choice {
+        Ok(pcm_core::reports::Choice { build: Some(b), .. }) => {
+            let l = match b.loader {
+                pcm_core::detect::ModLoader::Forge => "Forge",
+                pcm_core::detect::ModLoader::NeoForge => "NeoForge",
+                _ => "Fabric",
+            };
+            format!("{l} {}", b.label)
+        }
+        _ => String::new(),
+    };
     ReportInfo {
         kind,
         unsupported,
-        embedded: kind.map(|k| !pcm_core::reports::embedded(k).is_empty()).unwrap_or(false),
+        embedded: choice.as_ref().map(|c| !pcm_core::reports::embedded_choice(c).is_empty()).unwrap_or(false),
         installed: kind.map(|k| pcm_core::reports::installed(&s.dir(), k)).unwrap_or(false),
+        build,
+        exact: choice.as_ref().map(|c| c.exact).unwrap_or(true),
+        can_retry: s.report.incompatible.iter().any(|v| v == s.mc_version.trim()),
+        active: app.state::<crate::social::Social>().report_active.lock().unwrap().contains(&s.id),
         settings: s.report.clone(),
         reports: pcm_core::reports::list(&s.dir()),
         restart_needed,
@@ -1869,7 +1901,7 @@ pub async fn report_info(app: AppHandle, id: String) -> R<ReportInfo> {
     bg(move || {
         let state = app.state::<AppState>();
         let s = server_of(&state, &id)?;
-        Ok(report_info_for(&state, &s, false))
+        Ok(report_info_for(&app, &s, false))
     })
     .await
 }
@@ -1885,29 +1917,49 @@ pub async fn report_save(app: AppHandle, id: String, settings: pcm_core::reports
         let s = {
             let mut c = state.config.lock().unwrap();
             let srv = c.server_mut(&id).ok_or("сервер не найден")?;
+            // список откатов ведёт менеджер (сбрасывается только кнопкой «Попробовать снова»)
+            settings.incompatible = srv.report.incompatible.clone();
             srv.report = settings.clone();
             srv.clone()
         };
         state.save()?;
         let lang = state.config.lock().unwrap().language.clone();
         let mut restart = false;
-        if let Ok(kind) = pcm_core::reports::kind_for(&s) {
+        let area = |k| if k == pcm_core::reports::Kind::Plugin { "plugins" } else { "mods" };
+        if let Ok(choice) = pcm_core::reports::choose(&s) {
             let dir = s.dir();
             if settings.enabled {
-                let changed = pcm_core::reports::install(&dir, kind).map_err(e)?;
+                let changed = pcm_core::reports::install(&dir, &choice).map_err(e)?;
                 pcm_core::reports::write_settings(&s, &lang).map_err(e)?;
                 restart = changed && state.pm.is_running(&id);
                 if changed {
-                    journal(&state, &id, if kind == pcm_core::reports::Kind::Plugin { "plugins" } else { "mods" }, "Включён баг-трекер (/report)");
+                    journal(&state, &id, area(choice.kind), "Включён баг-трекер (/report)");
                 }
-            } else if pcm_core::reports::installed(&dir, kind) {
-                pcm_core::reports::uninstall(&dir, kind).map_err(e)?;
+            } else if pcm_core::reports::installed(&dir, choice.kind) {
+                pcm_core::reports::uninstall(&dir, choice.kind).map_err(e)?;
                 app.state::<crate::social::Social>().report_active.lock().unwrap().remove(&id);
                 restart = state.pm.is_running(&id);
-                journal(&state, &id, if kind == pcm_core::reports::Kind::Plugin { "plugins" } else { "mods" }, "Выключен баг-трекер");
+                journal(&state, &id, area(choice.kind), "Выключен баг-трекер");
             }
         }
-        Ok(report_info_for(&state, &s, restart))
+        Ok(report_info_for(&app, &s, restart))
+    })
+    .await
+}
+
+/// «Попробовать снова»: забыть, что мод откатывали на этой версии.
+#[tauri::command]
+pub async fn report_retry(app: AppHandle, id: String) -> R<ReportInfo> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        let s = {
+            let mut c = state.config.lock().unwrap();
+            let srv = c.server_mut(&id).ok_or("сервер не найден")?;
+            srv.report.incompatible.clear();
+            srv.clone()
+        };
+        state.save()?;
+        Ok(report_info_for(&app, &s, false))
     })
     .await
 }

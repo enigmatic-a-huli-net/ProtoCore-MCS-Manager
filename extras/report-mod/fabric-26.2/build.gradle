@@ -1,0 +1,27 @@
+// сгенерировано gen-fabric.py — правь шаблон, а не этот файл
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.19.7'
+}
+
+def shared = new Properties()
+file('../gradle.properties').withInputStream { shared.load(it) }
+version = shared.mod_version
+group = 'net.protocore'
+base { archivesName = 'ProtoCoreReport-fabric-26.2' }
+
+sourceSets.main.java.srcDirs += ['../common/src/main/java', '../mc/26.2']
+
+dependencies {
+    minecraft 'com.mojang:minecraft:26.2'
+    implementation 'net.fabricmc:fabric-loader:0.16.10'
+    implementation 'net.fabricmc.fabric-api:fabric-api:0.161.0+26.2'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8'; options.release = 25 }
+
+processResources {
+    def props = [version: project.version, mc_range: '>=26.2 <26.3']
+    inputs.properties props
+    filesMatching('fabric.mod.json') { expand props }
+}

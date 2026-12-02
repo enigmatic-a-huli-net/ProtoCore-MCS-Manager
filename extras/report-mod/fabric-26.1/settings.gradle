@@ -1,0 +1,13 @@
+pluginManagement {
+    repositories {
+        maven { url = 'https://maven.fabricmc.net/' }
+        gradlePluginPortal()
+    }
+    resolutionStrategy {
+        eachPlugin {
+            // у «net.fabricmc.fabric-loom» (без перемаппинга, для 26+) нет маркера плагина
+            if (requested.id.id.startsWith('net.fabricmc.fabric-loom')) useModule("net.fabricmc:fabric-loom:${requested.version}")
+        }
+    }
+}
+rootProject.name = 'ProtoCoreReport-fabric-26.1'
