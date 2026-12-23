@@ -44,6 +44,8 @@ pub struct ReportSettings {
     pub quick: bool,
     /// Уведомлять о новых репортах (Telegram/Discord)
     pub notify_new: bool,
+    /// Сообщить игроку в игре, когда его репорт исправлен или отклонён
+    pub notify_player: bool,
     /// Версии Minecraft, на которых сборка мода не запустилась (менеджер её откатил)
     pub incompatible: Vec<String>,
 }
@@ -60,6 +62,7 @@ impl Default for ReportSettings {
             reporter_list: vec![],
             quick: true,
             notify_new: true,
+            notify_player: true,
             incompatible: vec![],
         }
     }
@@ -407,6 +410,15 @@ pub struct Report {
     /// скачанный скриншот лежит рядом
     #[serde(skip_deserializing)]
     pub has_image: bool,
+    /// Игроку уже сообщили, что репорт решён
+    #[serde(default)]
+    pub notified: bool,
+    /// Что было в консоли перед репортом (context.txt рядом)
+    #[serde(skip_deserializing)]
+    pub context: String,
+    /// «Подпись» ошибки из консоли — по ней склеиваются похожие репорты
+    #[serde(skip_deserializing)]
+    pub signature: String,
 }
 
 /// id репорта из интерфейса — только безопасные символы.
@@ -435,6 +447,8 @@ pub fn list(dir: &Path) -> Vec<Report> {
             r.status = "new".into();
         }
         r.has_image = image_file(&p).is_some();
+        r.context = fs::read_to_string(p.join("context.txt")).unwrap_or_default();
+        r.signature = signature(&r.context);
         out.push(r);
     }
     out.sort_by(|a, b| b.id.cmp(&a.id));
@@ -465,6 +479,122 @@ pub fn set_status(dir: &Path, id: &str, status: &str, note: &str) -> Result<()> 
     fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
     fs::rename(&tmp, &p)?;
     Ok(())
+}
+
+/// Сохранить, что было в консоли перед репортом (если ещё не сохранено).
+pub fn save_context(dir: &Path, id: &str, text: &str) -> Result<()> {
+    let p = report_dir(dir, id)?.join("context.txt");
+    if p.exists() || text.trim().is_empty() {
+        return Ok(());
+    }
+    fs::write(p, text)?;
+    Ok(())
+}
+
+/// Отметить, что игроку сообщили о решении.
+pub fn mark_notified(dir: &Path, id: &str) -> Result<()> {
+    let p = report_dir(dir, id)?.join("report.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p)?)?;
+    v["notified"] = json!(true);
+    let tmp = p.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&v)?)?;
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// Главная ошибка из контекста, без чисел и адресов: «java.lang.NullPointerException at com.simibubi.create…».
+pub fn signature(context: &str) -> String {
+    static NUM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let num = NUM.get_or_init(|| regex::Regex::new(r"[0-9a-f]{6,}|\d+").unwrap());
+    let lines: Vec<&str> = context.lines().collect();
+    // ближайшая к репорту (последняя) ошибка — обычно она и есть причина
+    let Some(i) = lines.iter().rposition(|l| {
+        let t = l.trim_start();
+        (t.contains("Exception") || t.contains("Error:")) && !t.starts_with("at ")
+    }) else {
+        return String::new();
+    };
+    // сообщение исключения + первая строка стека из кода мода (не java.*)
+    let head = lines[i].split_once("]: ").map(|x| x.1).unwrap_or(lines[i]).trim();
+    let head = head.split(": ").next().unwrap_or(head);
+    let frame = lines[i + 1..]
+        .iter()
+        .take(25)
+        .map(|l| l.trim())
+        .find(|l| l.starts_with("at ") && !l.starts_with("at java.") && !l.starts_with("at jdk.") && !l.starts_with("at sun."))
+        .map(|l| l.trim_start_matches("at ").split('(').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    let sig = if frame.is_empty() { head.to_string() } else { format!("{head} @ {frame}") };
+    num.replace_all(&sig, "#").chars().take(200).collect()
+}
+
+/// Ссылка «сообщить автору мода»: для GitHub — сразу форма нового issue с заполненным текстом.
+pub fn issue_link(tracker: &str, title: &str, body: &str) -> String {
+    let enc = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let t = tracker.trim().trim_end_matches('/');
+    static GH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let gh = GH.get_or_init(|| regex::Regex::new(r"^https?://github\.com/([\w.-]+)/([\w.-]+)").unwrap());
+    if let Some(c) = gh.captures(t) {
+        // тело урезаем: длинные ссылки браузер может не открыть
+        let body: String = body.chars().take(5000).collect();
+        return format!("https://github.com/{}/{}/issues/new?title={}&body={}", &c[1], c[2].trim_end_matches(".git"), enc(title), enc(&body));
+    }
+    t.to_string()
+}
+
+/// Текст для автора мода: что случилось, версии, контекст из консоли.
+pub fn issue_text(r: &Report, server: &crate::config::ServerEntry, mod_version: &str) -> (String, String) {
+    let title: String = format!("{}", r.text.lines().next().unwrap_or("").chars().take(90).collect::<String>());
+    let mut body = format!(
+        "**Description** (player report, translated by the server owner if needed):\n{}\n\n**Environment**\n- Minecraft: {}\n- Loader/core: {} {}\n- Mod: {} {}\n",
+        r.text, server.mc_version, server.core.label(), server.loader_version, r.target_name, mod_version
+    );
+    if !r.context.trim().is_empty() {
+        let ctx: String = r.context.chars().take(3500).collect();
+        body.push_str(&format!("\n**Server log before the report**\n```\n{ctx}\n```\n"));
+    }
+    body.push_str("\n_Sent from ProtoCore-MCS-Manager bug tracker._");
+    (title, body)
+}
+
+/// Сообщение игроку о решённом репорте — команда `tellraw` (JSON подходит и для SNBT в 1.21.5+).
+pub fn feedback_command(r: &Report, en: bool) -> Option<String> {
+    if !crate::players::valid_name(&r.player) {
+        return None;
+    }
+    let (status, color) = match (r.status.as_str(), en) {
+        ("done", false) => ("исправлено ✔", "green"),
+        ("done", true) => ("fixed ✔", "green"),
+        ("rejected", false) => ("отклонено", "gray"),
+        ("rejected", true) => ("declined", "gray"),
+        _ => return None,
+    };
+    let short: String = r.text.chars().take(50).collect();
+    let short = if r.text.chars().count() > 50 { format!("{short}…") } else { short };
+    let mut parts = vec![
+        json!(""),
+        json!({"text": "[Report] ", "color": "dark_purple"}),
+        json!({"text": if en { "Your report " } else { "Твой репорт " }, "color": "white"}),
+        json!({"text": format!("«{short}»"), "color": "gray", "italic": true}),
+        json!({"text": " — ", "color": "white"}),
+        json!({"text": status, "color": color, "bold": true}),
+    ];
+    if r.status == "done" {
+        parts.push(json!({"text": if en { " Thanks!" } else { " Спасибо!" }, "color": "white"}));
+    }
+    let note = r.note.trim();
+    if !note.is_empty() {
+        let n: String = note.chars().take(200).collect();
+        parts.push(json!({"text": format!("\n{} {n}", if en { "Admin:" } else { "Админ:" }), "color": "yellow"}));
+    }
+    Some(format!("tellraw {} {}", r.player, Value::Array(parts)))
 }
 
 /// Удалить: переносится в reports/.trash/ (на случай ошибки).
@@ -545,6 +675,29 @@ mod tests {
         assert!(kind_for(&s).is_err());
         let r = ReportSettings { cooldown_sec: 999, ..Default::default() };
         assert_eq!(r.cooldown(), 120);
+    }
+
+    #[test]
+    fn issues() {
+        let u = issue_link("https://github.com/Creators-of-Create/Create/issues", "Crash at farm", "line1\nline 2");
+        assert_eq!(u, "https://github.com/Creators-of-Create/Create/issues/new?title=Crash%20at%20farm&body=line1%0Aline%202");
+        assert_eq!(issue_link("https://discord.gg/abc", "t", "b"), "https://discord.gg/abc");
+    }
+
+    #[test]
+    fn sig_and_feedback() {
+        let ctx = "[12:00:01] [Server thread/ERROR]: Encountered an unexpected exception\njava.lang.NullPointerException: Cannot invoke \"x\" because 1234 is null\n\tat java.base/java.util.Objects.requireNonNull(Objects.java:233)\n\tat com.simibubi.create.content.Foo.tick(Foo.java:88)";
+        assert_eq!(signature(ctx), "java.lang.NullPointerException @ com.simibubi.create.content.Foo.tick");
+        assert_eq!(signature("all good"), "");
+        let mut r: Report = serde_json::from_value(json!({"id": "20260101-120000-ab", "player": "Steve", "type": "bug", "text": "сервер падает у фермы", "status": "done", "note": "обновил Create"})).unwrap();
+        let c = feedback_command(&r, false).unwrap();
+        assert!(c.starts_with("tellraw Steve [\"\","), "{c}");
+        assert!(c.contains("исправлено") && c.contains("обновил Create"));
+        r.status = "new".into();
+        assert!(feedback_command(&r, false).is_none());
+        r.status = "done".into();
+        r.player = "bad name;".into();
+        assert!(feedback_command(&r, false).is_none());
     }
 
     #[test]

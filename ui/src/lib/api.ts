@@ -96,7 +96,11 @@ export interface ScheduleSettings {
   skip_if_players: boolean;
   backup_enabled: boolean;
   backup_time: string;
+  lag_profile: boolean;
+  lag_tps: number;
 }
+export interface LagProfile { ts: number; tps: number | null; url: string; by: "auto" | "manual" }
+export interface ProfilesInfo { has_spark: boolean; profiling: boolean; profiles: LagProfile[] }
 
 export type AiProvider = "ollama" | "openai" | "anthropic" | "gemini";
 export interface AiSettings {
@@ -355,6 +359,9 @@ export const api = {
   reportSave: (id: string, settings: ReportSettings) => invoke<ReportInfo>("report_save", { id, settings }),
   reportRetry: (id: string) => invoke<ReportInfo>("report_retry", { id }),
   reportStatus: (id: string, report: string, status: string, note: string) => invoke<void>("report_status", { id, report, status, note }),
+  lagProfiles: (id: string) => invoke<ProfilesInfo>("lag_profiles", { id }),
+  lagProfileNow: (id: string) => invoke<void>("lag_profile_now", { id }),
+  reportIssue: (id: string, report: string) => invoke<{ url: string; body: string; github: boolean }>("report_issue", { id, report }),
   reportDelete: (id: string, report: string) => invoke<void>("report_delete", { id, report }),
   reportImage: (id: string, report: string) => invoke<string | null>("report_image", { id, report }),
   saveThemePresets: (presets: { name: string; theme: Theme }[]) => invoke<void>("save_theme_presets", { presets }),
@@ -499,12 +506,13 @@ export interface Plan { items: PlanItem[]; already: string[]; warnings: string[]
 
 export interface ReportSettings {
   enabled: boolean; reminder: boolean; cooldown_sec: number; reminder_to: "all" | "reporters" | "ops"; reminder_text: string;
-  reporters: "all" | "ops" | "list"; reporter_list: string[]; quick: boolean; notify_new: boolean; incompatible: string[];
+  reporters: "all" | "ops" | "list"; reporter_list: string[]; quick: boolean; notify_new: boolean; notify_player: boolean; incompatible: string[];
 }
-export const DEFAULT_REPORT: ReportSettings = { enabled: false, reminder: true, cooldown_sec: 10, reminder_to: "all", reminder_text: "", reporters: "all", reporter_list: [], quick: true, notify_new: true, incompatible: [] };
+export const DEFAULT_REPORT: ReportSettings = { enabled: false, reminder: true, cooldown_sec: 10, reminder_to: "all", reminder_text: "", reporters: "all", reporter_list: [], quick: true, notify_new: true, notify_player: true, incompatible: [] };
 export interface Report {
   id: string; time: string; player: string; uuid: string; type: "bug" | "feedback" | "idea"; target: string; target_name: string; text: string;
   image_url: string; world: string; x: number; y: number; z: number; source: string; status: "new" | "progress" | "done" | "rejected"; note: string; has_image: boolean;
+  notified: boolean; context: string; signature: string;
 }
 export interface ReportInfo { kind: "plugin" | "mod" | null; unsupported: string; embedded: boolean; installed: boolean; build: string; exact: boolean; can_retry: boolean; active: boolean; settings: ReportSettings; reports: Report[]; restart_needed: boolean }
 export interface SoundSettings { enabled: boolean; volume: number; on_start: boolean; on_stop: boolean; on_crash: boolean; on_join: boolean; on_warn: boolean }

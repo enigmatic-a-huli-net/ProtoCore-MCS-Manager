@@ -13,4 +13,6 @@ export const DEFAULT_SCHEDULE: ScheduleSettings = {
   skip_if_players: false,
   backup_enabled: false,
   backup_time: "04:00",
+  lag_profile: true,
+  lag_tps: 15,
 };

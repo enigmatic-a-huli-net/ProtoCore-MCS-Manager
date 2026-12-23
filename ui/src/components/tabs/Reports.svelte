@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { ask } from "@tauri-apps/plugin-dialog";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import Icon from "../Icon.svelte";
   import Hint from "../Hint.svelte";
   import { api, DEFAULT_REPORT, type Report, type ReportInfo, type ReportSettings, type ServerEntry } from "../../lib/api";
@@ -57,7 +58,24 @@
     }
   }
 
+  let fSig = $state("");
+  let showCtx = $state(false);
   const reports = $derived(info?.reports ?? []);
+  // сколько репортов с той же ошибкой в консоли
+  const sigCount = $derived(reports.reduce((m, r) => (r.signature ? m.set(r.signature, (m.get(r.signature) ?? 0) + 1) : m), new Map<string, number>()));
+  async function toAuthor() {
+    if (!sel) return;
+    try {
+      const l = await api.reportIssue(server.id, sel.id);
+      if (!l.github) {
+        await navigator.clipboard.writeText(l.body).catch(() => {});
+        toast(t("rp.issueCopied"), "info");
+      }
+      await openUrl(l.url);
+    } catch (e) {
+      fail(e);
+    }
+  }
   const targets = $derived([...new Map(reports.filter((r) => r.target).map((r) => [r.target, r.target_name || r.target])).entries()].sort((a, b) => a[1].localeCompare(b[1])));
   const shown = $derived(
     reports.filter((r) => {
@@ -65,6 +83,7 @@
       if (fStatus === "open" && (r.status === "done" || r.status === "rejected")) return false;
       if (fStatus && fStatus !== "open" && r.status !== fStatus) return false;
       if (fTarget && r.target !== fTarget) return false;
+      if (fSig && r.signature !== fSig) return false;
       if (q && !`${r.text} ${r.player} ${r.target_name}`.toLowerCase().includes(q.toLowerCase())) return false;
       return true;
     }),
@@ -196,6 +215,7 @@
             </div>
           {/if}
           <label class="check"><input type="checkbox" bind:checked={form.notify_new} />{t("rp.notify")}</label>
+          <label class="check"><input type="checkbox" bind:checked={form.notify_player} />{t("rp.notifyPlayer")}</label>
         {/if}
         <div class="row">
           <button class="btn primary sm" disabled={saving} onclick={save}>{saving ? "…" : t("act.save")}</button>
@@ -231,6 +251,7 @@
           </select>
         </div>
         <p class="muted small">{t("rp.counts", { n: reports.length, new: counts.new, bug: counts.bug })}</p>
+        {#if fSig}<p class="small"><span class="chip warn">{t("rp.sameError")}</span> <button class="btn sm ghost" onclick={() => (fSig = "")}>{t("rp.showAll")}</button></p>{/if}
       </div>
       <div class="list scroll">
         {#each shown as r (r.id)}
@@ -243,6 +264,7 @@
             <span class="meta">
               <span class="muted small">{when(r)}</span>
               {#if r.image_url || r.has_image}<Icon name="file" size={11} />{/if}
+              {#if r.signature && (sigCount.get(r.signature) ?? 0) > 1}<span class="chip warn tiny" title={r.signature}>×{sigCount.get(r.signature)}</span>{/if}
             </span>
           </button>
         {:else}
@@ -271,6 +293,16 @@
           <dt>{t("rp.where")}</dt><dd class="mono">{sel.world} {sel.x} {sel.y} {sel.z}</dd>
         </dl>
         <p class="text">{sel.text}</p>
+        {#if sel.signature}
+          <div class="sig small">
+            <span class="muted">{t("rp.error")}</span> <span class="mono">{sel.signature}</span>
+            {#if (sigCount.get(sel.signature) ?? 0) > 1}<button class="btn sm" onclick={() => (fSig = sel!.signature)}>{t("rp.similar", { n: sigCount.get(sel.signature) ?? 0 })}</button>{/if}
+          </div>
+        {/if}
+        {#if sel.context}
+          <button class="btn sm ghost ctxbtn" onclick={() => (showCtx = !showCtx)}><Icon name="terminal" size={13} />{t("rp.context")}</button>
+          {#if showCtx}<pre class="ctx">{sel.context}</pre>{/if}
+        {/if}
         {#if img}
           {#if img.uri}
             <a class="shot" href={sel.image_url || undefined} target="_blank" rel="noreferrer"><img src={img.uri} alt="" /></a>
@@ -289,7 +321,13 @@
           <span>{t("rp.note")}</span>
           <textarea rows="3" bind:value={note} maxlength="2000" placeholder={t("rp.notePh")}></textarea>
         </label>
-        <div><button class="btn sm" disabled={note === (sel.note ?? "")} onclick={saveNote}>{t("rp.saveNote")}</button></div>
+        <div class="row wrap">
+          <button class="btn sm" disabled={note === (sel.note ?? "")} onclick={saveNote}>{t("rp.saveNote")}</button>
+          {#if sel.target && sel.target !== "minecraft"}<button class="btn sm" onclick={toAuthor}><Icon name="link" size={13} />{t("rp.toAuthor")}</button>{/if}
+        </div>
+        {#if sel.status === "done" || sel.status === "rejected"}
+          <p class="muted small">{sel.notified ? t("rp.notified") : info?.settings.notify_player ? t("rp.willNotify") : ""}</p>
+        {/if}
       {:else}
         <div class="empty small">{reports.length ? t("rp.pick") : t("rp.howTo")}</div>
       {/if}
@@ -298,6 +336,10 @@
 </div>
 
 <style>
+  .tiny { font-size: 10px; padding: 0 5px; }
+  .sig { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; word-break: break-all; }
+  .ctxbtn { justify-self: start; }
+  .ctx { font-family: var(--mono); font-size: 11px; background: var(--console); padding: 8px 10px; border-radius: 6px; max-height: 260px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 0; }
   .wrapx { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 12px 16px 14px; overflow: auto; }
   .settings { padding: 10px 16px; display: grid; gap: 10px; }
   .settings p { margin: 0; }

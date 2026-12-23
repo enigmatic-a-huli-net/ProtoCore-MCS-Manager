@@ -2110,7 +2110,69 @@ pub async fn report_retry(app: AppHandle, id: String) -> R<ReportInfo> {
 pub async fn report_status(app: AppHandle, id: String, report: String, status: String, note: String) -> R<()> {
     bg(move || {
         let state = app.state::<AppState>();
-        pcm_core::reports::set_status(&server_of(&state, &id)?.dir(), &report, &status, &note).map_err(e)
+        let s = server_of(&state, &id)?;
+        pcm_core::reports::set_status(&s.dir(), &report, &status, &note).map_err(e)?;
+        // игрок сейчас в игре — сообщим сразу, иначе при следующем входе
+        if let Some(r) = pcm_core::reports::list(&s.dir()).into_iter().find(|r| r.id == report) {
+            let online: Vec<String> = state.pm.status(&id).players.into_iter().filter(|p| p.eq_ignore_ascii_case(&r.player)).collect();
+            if !online.is_empty() {
+                crate::social::report_feedback(&app, &id, &online);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn lag_profiles(app: AppHandle, id: String) -> R<crate::scheduler::ProfilesInfo> {
+    let state = app.state::<AppState>();
+    let s = server_of(&state, &id)?;
+    Ok(crate::scheduler::profiles(&app, &id, &s.dir()))
+}
+
+#[tauri::command]
+pub fn lag_profile_now(app: AppHandle, id: String) -> R<()> {
+    let state = app.state::<AppState>();
+    if !state.pm.is_running(&id) {
+        return Err("сервер не запущен".into());
+    }
+    let tps = app.state::<crate::scheduler::Sched>().servers.lock().unwrap().get(&id).and_then(|x| x.history.back().map(|t| t.tps as f64));
+    if !crate::scheduler::start_profile(&app, &id, tps, "manual") {
+        return Err("профиль уже снимается".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct IssueLink {
+    url: String,
+    /// Текст для вставки, если трекер не GitHub (форму там не заполнить ссылкой)
+    body: String,
+    github: bool,
+}
+
+/// «Сообщить автору мода»: ссылка на трекер мода (для GitHub — с заполненной формой).
+#[tauri::command]
+pub async fn report_issue(app: AppHandle, id: String, report: String) -> R<IssueLink> {
+    bg(move || {
+        let state = app.state::<AppState>();
+        let s = server_of(&state, &id)?;
+        let r = pcm_core::reports::list(&s.dir()).into_iter().find(|r| r.id == report).ok_or("репорт не найден")?;
+        let (tracker, version) = if s.core.supports_mods() {
+            let m = mods::list(&s.dir(), s.core.mod_loader(), &s.mods);
+            let hit = m.mods.into_iter().find(|x| x.id == r.target || x.meta.ids.iter().any(|i| *i == r.target));
+            hit.map(|x| (if x.meta.issues.is_empty() { x.meta.homepage.clone() } else { x.meta.issues.clone() }, x.meta.version.clone())).unwrap_or_default()
+        } else {
+            let p = pcm_core::plugins::list(&s.dir());
+            p.plugins.into_iter().find(|x| x.name.eq_ignore_ascii_case(&r.target) || x.name.eq_ignore_ascii_case(&r.target_name)).map(|x| (x.website.clone(), x.version.clone())).unwrap_or_default()
+        };
+        if tracker.trim().is_empty() {
+            return Err("у этого мода/плагина не указан сайт или трекер ошибок".into());
+        }
+        let (title, body) = pcm_core::reports::issue_text(&r, &s, &version);
+        let url = pcm_core::reports::issue_link(&tracker, &title, &body);
+        Ok(IssueLink { github: url.contains("/issues/new?"), url, body })
     })
     .await
 }

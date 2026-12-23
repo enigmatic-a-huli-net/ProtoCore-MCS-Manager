@@ -84,6 +84,27 @@ pub fn check_reports(app: &AppHandle) {
                 }
             }
         };
+        // что было в консоли перед репортом — пригодится и админу, и автору мода
+        if !fresh.is_empty() {
+            let st = app.state::<AppState>();
+            let lines = st.pm.log_buffer(&s.id, 0);
+            let cutoff = chrono::Utc::now().timestamp_millis() - 180_000;
+            let mut ctx: Vec<String> = lines
+                .iter()
+                .filter(|l| l.ts >= cutoff && l.level != pcm_core::process::Level::System)
+                .filter(|l| matches!(l.level, pcm_core::process::Level::Warn | pcm_core::process::Level::Error) || l.text.trim_start().starts_with("at ") || l.text.contains("Exception"))
+                .map(|l| l.text.clone())
+                .collect();
+            if ctx.len() > 120 {
+                ctx.drain(..ctx.len() - 120);
+            }
+            if !ctx.is_empty() {
+                let text = pcm_core::ai::redact(&ctx.join("\n"));
+                for r in &fresh {
+                    let _ = pcm_core::reports::save_context(&s.dir(), &r.id, &text);
+                }
+            }
+        }
         if !s.report.notify_new {
             continue;
         }
@@ -272,6 +293,7 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
     }
     if !joined.is_empty() {
         sound(app, pcm_core::sound::Sound::Join, &format!("join:{id}"), Duration::from_secs(3));
+        report_feedback(app, id, &joined);
     }
     if !joined.is_empty() && app.state::<AppState>().config.lock().unwrap().notify.on_join {
         let n = server_name(app, id);
@@ -279,6 +301,38 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
             notify(app, &format!("join:{id}:{p}"), Duration::from_secs(60), format!("👋 {p} зашёл на «{n}»"));
         }
     }
+}
+
+/// Игрок зашёл — рассказать ему, что стало с его репортами (исправлено / отклонено).
+pub fn report_feedback(app: &AppHandle, id: &str, names: &[String]) {
+    let st = app.state::<AppState>();
+    let (s, en) = {
+        let c = st.config.lock().unwrap();
+        (c.server(id).cloned(), c.language == "en")
+    };
+    let Some(s) = s.filter(|s| s.report.enabled && s.report.notify_player) else { return };
+    let list = pcm_core::reports::list(&s.dir());
+    let todo: Vec<_> = list
+        .into_iter()
+        .filter(|r| !r.notified && (r.status == "done" || r.status == "rejected") && names.iter().any(|n| n.eq_ignore_ascii_case(&r.player)))
+        .take(5)
+        .collect();
+    if todo.is_empty() {
+        return;
+    }
+    let (app, id) = (app.clone(), id.to_string());
+    std::thread::spawn(move || {
+        // пусть игрок сначала прогрузится — иначе сообщение утонет в приветствиях
+        std::thread::sleep(Duration::from_secs(4));
+        let st = app.state::<AppState>();
+        for r in todo {
+            if let Some(cmd) = pcm_core::reports::feedback_command(&r, en) {
+                if st.pm.send(&id, &cmd).is_ok() {
+                    let _ = pcm_core::reports::mark_notified(&s.dir(), &r.id);
+                }
+            }
+        }
+    });
 }
 
 /// Белый список не пустил игрока — спросить в Telegram, пустить ли.

@@ -28,8 +28,23 @@ pub struct SrvSched {
     last_tps: Option<Instant>,
     bad_cmds: HashSet<String>,
     pub history: VecDeque<Tps>,
+    /// замеров TPS подряд ниже порога профилирования
+    low_streak: u32,
+    last_profile: Option<Instant>,
+    pub profiling: bool,
+    pub profiles: VecDeque<Profile>,
     /// pid процесса, для которого собирались данные (сбрасываем при новом запуске)
     pid: Option<u32>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Profile {
+    /// мс с начала эпохи
+    pub ts: i64,
+    pub tps: Option<f64>,
+    pub url: String,
+    /// auto / manual
+    pub by: String,
 }
 
 #[derive(Default)]
@@ -78,6 +93,87 @@ pub fn info(app: &AppHandle, id: &str) -> MonitorInfo {
         out.history = x.history.iter().cloned().collect();
     }
     out
+}
+
+/// Профиль spark на 60 секунд в отдельном потоке: ссылка на отчёт — в консоль, список и Telegram.
+pub fn start_profile(app: &AppHandle, id: &str, tps: Option<f64>, by: &str) -> bool {
+    {
+        let sched = app.state::<Sched>();
+        let mut m = sched.servers.lock().unwrap();
+        let e = m.entry(id.to_string()).or_default();
+        if e.profiling {
+            return false;
+        }
+        e.profiling = true;
+        e.last_profile = Some(Instant::now());
+    }
+    let (app, id, by) = (app.clone(), id.to_string(), by.to_string());
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let seq = state.pm.log_buffer(&id, 0).last().map(|l| l.seq).unwrap_or(0);
+        state.pm.system(&id, if by == "auto" { "🔬 TPS долго низкий — снимаю профиль spark на 60 секунд…" } else { "🔬 Снимаю профиль spark на 60 секунд…" });
+        let url = if state.pm.send(&id, "spark profiler start --timeout 60").is_ok() {
+            let find = |t: &str| -> Option<String> {
+                let i = t.find("https://spark.lucko.me/")?;
+                let rest = &t[i + "https://spark.lucko.me/".len()..];
+                let code: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                (!code.is_empty()).then(|| format!("https://spark.lucko.me/{code}"))
+            };
+            let mut found = None;
+            for _ in 0..110 {
+                std::thread::sleep(Duration::from_secs(1));
+                if let Some(u) = state.pm.log_buffer(&id, seq).iter().find_map(|l| find(&l.text)) {
+                    found = Some(u);
+                    break;
+                }
+                if !state.pm.is_running(&id) {
+                    break;
+                }
+            }
+            found
+        } else {
+            None
+        };
+        let sched = app.state::<Sched>();
+        {
+            let mut m = sched.servers.lock().unwrap();
+            let e = m.entry(id.clone()).or_default();
+            e.profiling = false;
+            if let Some(u) = &url {
+                e.profiles.push_front(Profile { ts: chrono::Utc::now().timestamp_millis(), tps, url: u.clone(), by: by.clone() });
+                e.profiles.truncate(10);
+            }
+        }
+        match url {
+            Some(u) => {
+                state.pm.system(&id, format!("🔬 Отчёт spark: {u} — там видно, какие моды, сущности и чанки занимают время тика"));
+                let name = state.config.lock().unwrap().server(&id).map(|s| s.name.clone()).unwrap_or_default();
+                let why = tps.map(|t| format!("TPS {t:.1}. ")).unwrap_or_default();
+                crate::social::notify(&app, &format!("profile:{id}"), Duration::from_secs(60), format!("🔬 «{name}»: {why}Профиль лагов: {u}"));
+            }
+            None => state.pm.system(&id, "⚠ spark не прислал ссылку на отчёт (проверь, что мод/плагин spark загружен)"),
+        }
+        let _ = app.emit("pcm://profile", &id);
+    });
+    true
+}
+
+#[derive(Serialize)]
+pub struct ProfilesInfo {
+    has_spark: bool,
+    profiling: bool,
+    profiles: Vec<Profile>,
+}
+
+pub fn profiles(app: &AppHandle, id: &str, dir: &std::path::Path) -> ProfilesInfo {
+    let sched = app.state::<Sched>();
+    let m = sched.servers.lock().unwrap();
+    let e = m.get(id);
+    ProfilesInfo {
+        has_spark: has_spark(dir),
+        profiling: e.map(|x| x.profiling).unwrap_or(false),
+        profiles: e.map(|x| x.profiles.iter().cloned().collect()).unwrap_or_default(),
+    }
 }
 
 fn has_spark(dir: &std::path::Path) -> bool {
@@ -231,7 +327,17 @@ fn tick(app: &AppHandle) {
                                 while e.history.len() > HISTORY {
                                     e.history.pop_front();
                                 }
+                                // долго лагает — снять профиль spark, чтобы было видно, что ест тики
+                                e.low_streak = if (t.tps as f32) < s.schedule.lag_tps { e.low_streak + 1 } else { 0 };
+                                let want = s.schedule.lag_profile
+                                    && e.low_streak >= 3
+                                    && !e.profiling
+                                    && e.last_profile.map_or(true, |p| p.elapsed() > Duration::from_secs(1800))
+                                    && has_spark(&s.dir());
                                 drop(m);
+                                if want {
+                                    start_profile(app, &s.id, Some(t.tps as f64), "auto");
+                                }
                                 let _ = app.emit("pcm://tps", TpsEvent { id: &s.id, tps: &t });
                             }
                             None => {

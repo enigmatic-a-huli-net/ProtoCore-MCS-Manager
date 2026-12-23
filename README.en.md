@@ -94,6 +94,8 @@ The interface is available in Russian and English (Settings → Language). Scree
 - **Mod bisect** — finds the mod that crashes the server using a test copy (own world and port).
 - **Logs** — search all logs including old compressed ones; compress and clean up.
 - **Optimization** — advice on memory, Java, settings and mods with “apply” buttons.
+  **Lag profiling**: with spark installed, when TPS stays low the manager records a profile by itself and sends
+  the report link — it shows which mods, entities and chunks eat the tick.
 
 ### Snapshots (restic)
 - Incremental and deduplicated — a snapshot before every start takes almost no space.
@@ -119,6 +121,9 @@ The interface is available in Russian and English (Settings → Language). Scree
   `/repo <type> <text>`. Installed automatically: a server-side mod for Forge, NeoForge and Fabric (1.16.5–26.x, the
   manager picks the build for the server's version; players download nothing) or a plugin for Paper/Spigot.
   Players get a reminder when the console shows an error. Reports with filters and statuses in the Reports tab.
+  Each report gets the console lines before it, reports with the same error are grouped, “Report to the mod author”
+  opens the mod's tracker (a pre-filled form on GitHub), and the player is told in game when their report is
+  fixed or declined, together with the admin's reply.
 - **Telegram bot** — `/status`, `/players`, `/run`, `/stop`, `/restart`, `/backup`, `/say`, `/proot`.
   Only admins can control servers; dangerous commands need a button confirmation.
 

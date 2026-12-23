@@ -81,6 +81,9 @@ pub struct ModMeta {
     /// Возможно несовместим (conflicts / discouraged)
     pub conflicts: Vec<String>,
     pub homepage: String,
+    /// Куда сообщать об ошибках (issueTrackerURL / contact.issues)
+    #[serde(default)]
+    pub issues: String,
     /// Основные Java-пакеты мода (com.simibubi.create …) — чтобы по стектрейсу понять, чей это код
     #[serde(default)]
     pub packages: Vec<String>,
@@ -281,6 +284,7 @@ fn empty_meta() -> ModMeta {
         breaks: vec![],
         conflicts: vec![],
         homepage: String::new(),
+        issues: String::new(),
         packages: vec![],
         library: false,
     }
@@ -488,6 +492,7 @@ pub fn parse_fabric(s: &str, m: &mut ModMeta) {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    m.issues = v.pointer("/contact/issues").and_then(Value::as_str).unwrap_or("").to_string();
     m.side = match v.get("environment").and_then(Value::as_str) {
         Some("client") => Side::Client,
         Some("server") => Side::Server,
@@ -598,6 +603,7 @@ pub fn parse_forge_toml(s: &str, loader: ModLoader, jar_version: Option<&str>, m
         }
     };
 
+    m.issues = doc.get("issueTrackerURL").and_then(|x| x.as_str()).unwrap_or("").to_string();
     if let Some(mods) = doc.get("mods").and_then(|v| v.as_array()) {
         for (i, md) in mods.iter().enumerate() {
             let Some(id) = md.get("modId").and_then(|x| x.as_str()) else { continue };

@@ -312,6 +312,9 @@ pub struct ScheduleSettings {
     /// Ночной бэкап
     pub backup_enabled: bool,
     pub backup_time: String,
+    /// Сам снимать профиль spark, когда TPS долго ниже порога
+    pub lag_profile: bool,
+    pub lag_tps: f32,
 }
 
 impl Default for ScheduleSettings {
@@ -328,6 +331,8 @@ impl Default for ScheduleSettings {
             skip_if_players: false,
             backup_enabled: false,
             backup_time: "04:00".into(),
+            lag_profile: true,
+            lag_tps: 15.0,
         }
     }
 }
