@@ -3,7 +3,7 @@ import { api, on, type NetReport, type BisectReport, type BisectStep, type Tps, 
 import { translate, type Key } from "./i18n";
 import { applyTheme } from "./theme";
 
-export type Tab = "console" | "players" | "network" | "diag" | "mods" | "plugins" | "backups" | "schedule" | "optimize" | "launch" | "properties" | "reports";
+export type Tab = "console" | "players" | "network" | "diag" | "mods" | "plugins" | "backups" | "schedule" | "optimize" | "launch" | "properties" | "reports" | "proot";
 
 interface Toast { id: number; kind: "info" | "ok" | "error"; text: string }
 
@@ -31,6 +31,8 @@ export const app = $state({
   javaProgress: null as { major: number; done: number; total: number } | null,
   createLog: [] as string[],
   tps: {} as Record<string, Tps>,
+  /** Что сейчас делает Proot (по серверам) */
+  prootProgress: {} as Record<string, string>,
   net: null as NetReport | null,
   bisect: {} as Record<string, { running: boolean; status: string; steps: BisectStep[]; report: BisectReport | null }>,
   createProgress: null as { done: number; total: number } | null,
@@ -116,6 +118,7 @@ export async function init() {
     toast(`${s?.name ?? ""}: ${t("dg.qEvent", { list: mods.map((m) => m.name).join(", ") })}`, "info");
   });
   await on<{ id: string; tps: Tps }>("pcm://tps", ({ id, tps }) => (app.tps[id] = tps));
+  await on<{ id: string; text: string }>("pcm://proot", ({ id, text }) => (app.prootProgress[id] = text));
   await on<{ type: "step" | "status" | "done"; id: string; step?: BisectStep; text?: string; report?: BisectReport }>("pcm://bisect", (ev) => {
     const b = (app.bisect[ev.id] ??= { running: true, status: "", steps: [], report: null });
     if (ev.type === "step" && ev.step) b.steps = [...b.steps, ev.step];

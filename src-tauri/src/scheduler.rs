@@ -173,6 +173,22 @@ fn tick(app: &AppHandle) {
         let st = state.pm.status(&s.id);
         let running = st.status == Status::Running;
 
+        // ---------- онлайн для графика и истёкшие временные баны
+        if running {
+            let t = chrono::Utc::now().timestamp();
+            let (sampled, expired) = crate::social::with_db(app, &s.id, |db| (db.sample(t, st.players.len()), db.expired_bans(t)));
+            for name in &expired {
+                if state.pm.send(&s.id, &format!("pardon {name}")).is_ok() {
+                    state.pm.system(&s.id, format!("⏱ Временный бан {name} истёк — бан снят"));
+                    crate::social::audit(app, &s.id, &format!("pardon {name}"), "schedule");
+                    crate::social::with_db(app, &s.id, |db| db.tempbans.remove(name));
+                }
+            }
+            if sampled || !expired.is_empty() {
+                crate::social::mark_dirty(app, &s.id);
+            }
+        }
+
         // новый процесс — сбрасываем данные прошлого запуска
         {
             let mut m = sched.servers.lock().unwrap();

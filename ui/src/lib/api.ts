@@ -80,6 +80,8 @@ export interface ServerEntry {
   auto_restart: boolean;
   schedule: ScheduleSettings;
   report: ReportSettings;
+  player_buttons: PlayerButton[];
+  wl_requests: boolean;
 }
 
 export interface ScheduleSettings {
@@ -96,6 +98,21 @@ export interface ScheduleSettings {
   backup_time: string;
 }
 
+export type AiProvider = "ollama" | "openai" | "anthropic" | "gemini";
+export interface AiSettings {
+  enabled: boolean; provider: AiProvider; base_url: string; model: string; api_key: string;
+  allow_actions: boolean; redact: boolean; max_steps: number; telegram: boolean;
+}
+export const DEFAULT_AI: AiSettings = { enabled: false, provider: "ollama", base_url: "", model: "", api_key: "", allow_actions: true, redact: true, max_steps: 10, telegram: false };
+export const AI_URLS: Record<AiProvider, string> = {
+  ollama: "http://localhost:11434",
+  openai: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  gemini: "https://generativelanguage.googleapis.com/v1beta",
+};
+export interface ProotItem { kind: "user" | "assistant" | "step" | "action" | "error"; text: string; status: "" | "pending" | "done" | "declined" | "failed"; detail: string }
+export interface ProotView { view: ProotItem[]; pending: { call: { id: string; name: string; args: unknown }; summary: string } | null; busy: boolean; unavailable: string; no_tools: boolean; name: string }
+
 export interface Config {
   language: "ru" | "en";
   theme: Theme;
@@ -111,6 +128,7 @@ export interface Config {
   sounds: SoundSettings;
   theme_presets: { name: string; theme: Theme }[];
   notify: NotifySettings;
+  ai: AiSettings;
   selected: string;
   servers: ServerEntry[];
 }
@@ -245,6 +263,14 @@ export const api = {
   saveSettings: (settings: Pick<Config, "language" | "theme" | "close_to_tray" | "console_lines" | "check_updates" | "curseforge_key" | "servers_root" | "network_monitor" | "notify">) =>
     invoke<void>("save_settings", { settings }),
   branding: () => invoke<{ logo: string | null; splash: string | null }>("get_branding"),
+  prootView: (id: string) => invoke<ProotView>("proot_view", { id }),
+  prootAsk: (id: string, text: string) => invoke<ProotView>("proot_ask", { id, text }),
+  prootDecide: (id: string, approve: boolean) => invoke<ProotView>("proot_decide", { id, approve }),
+  prootStop: (id: string) => invoke<void>("proot_stop", { id }),
+  prootReset: (id: string) => invoke<ProotView>("proot_reset", { id }),
+  prootModels: (settings: AiSettings) => invoke<string[]>("proot_models", { settings }),
+  prootTest: (settings: AiSettings) => invoke<string>("proot_test", { settings }),
+  prootSaveSettings: (settings: AiSettings) => invoke<void>("proot_save_settings", { settings }),
 
   detect: (path: string) => invoke<Detection>("detect_folder", { path }),
   addServer: (path: string, name?: string) => invoke<ServerEntry>("add_server", { path, name }),
@@ -356,7 +382,11 @@ export const api = {
   packExport: (id: string, path: string, includeConfig: boolean) => invoke<ExportResult>("modpack_export", { id, path, includeConfig }),
 
   playersInfo: (id: string) => invoke<PlayersInfo>("players_info", { id }),
-  playerAction: (id: string, action: string, name: string, reason = "") => invoke<void>("player_action", { id, action, name, reason }),
+  playerAction: (id: string, action: string, name: string, reason = "", minutes?: number) => invoke<void>("player_action", { id, action, name, reason, minutes }),
+  playersBulk: (id: string, action: string, names: string[], arg = "", minutes?: number) => invoke<{ ok: number; errors: string[] }>("players_bulk", { id, action, names, arg, minutes }),
+  playerCard: (id: string, name: string) => invoke<PlayerCardInfo>("player_card", { id, name }),
+  playerNote: (id: string, name: string, text: string) => invoke<void>("player_note", { id, name, text }),
+  playerRequestDrop: (id: string, name: string) => invoke<void>("player_request_drop", { id, name }),
   notifyTest: (settings: NotifySettings) => invoke<string>("notify_test", { settings }),
 
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
@@ -583,4 +613,20 @@ export interface PlayersInfo {
   shared_ips: [string, string[]][];
   chat: { ts: number; name: string; msg: string }[];
   audit: { ts: number; cmd: string; by: string }[];
+  requests: { name: string; ts: number; tries: number }[];
+  tempbans: Record<string, { until: number; reason: string }>;
+  samples: [number, number][];
+}
+export interface PlayerButton { label: string; command: string; confirm: boolean }
+export interface InvItem { slot: number; id: string; count: number }
+export interface PlayerLive { health: number | null; food: number | null; xp_level: number | null; pos: [number, number, number] | null; dimension: string; gamemode: number | null; inventory: InvItem[] }
+export interface PlayerCardInfo {
+  name: string; online: boolean; note: string; uuid: string;
+  rec: { first_seen: number; last_seen: number; total_secs: number; sessions: number; ips: string[]; online_since: number };
+  tempban: { until: number; reason: string } | null;
+  alts: string[];
+  chat: { ts: number; name: string; msg: string }[];
+  audit: { ts: number; cmd: string; by: string }[];
+  reports: Report[];
+  live: PlayerLive | null;
 }

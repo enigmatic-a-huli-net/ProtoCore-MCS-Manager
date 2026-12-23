@@ -204,6 +204,8 @@ pub enum BotCmd {
     Restart(Option<String>),
     Backup(Option<String>),
     Say(Option<String>, String),
+    /// Вопрос ИИ-помощнику: «/proot 1 почему не заходит?»
+    Proot(String),
     Unknown(String),
 }
 
@@ -232,6 +234,7 @@ pub fn parse_cmd(text: &str) -> Option<BotCmd> {
             // «/say smp текст» или «/say текст»
             BotCmd::Say(None, r)
         }
+        "proot" | "ask" => BotCmd::Proot(rest.unwrap_or_default()),
         other => BotCmd::Unknown(other.to_string()),
     })
 }
@@ -244,6 +247,7 @@ pub const BOT_HELP: &str = "ProtoCore-MCS-Manager\n\
 /restart <сервер> — перезапустить\n\
 /backup <сервер> — снапшот\n\
 /say <сервер> <текст> — сообщение в чат сервера\n\
+/proot <сервер> <вопрос> — спросить ИИ-помощника (если он включён)\n\
 /id — твой Telegram id (чтобы владелец добавил тебя в администраторы)\n\
 Сервер — номер из /status или название: /restart 1, /stop lobby.\n\
 Управлять (/run, /stop, /restart, /backup, /say) могут только администраторы; запуск, остановку и перезапуск нужно подтвердить кнопкой.";
@@ -251,7 +255,8 @@ pub const BOT_HELP: &str = "ProtoCore-MCS-Manager\n\
 impl BotCmd {
     /// Команды, меняющие состояние сервера.
     pub fn dangerous(&self) -> bool {
-        matches!(self, BotCmd::Start(_) | BotCmd::Stop(_) | BotCmd::Restart(_) | BotCmd::Backup(_) | BotCmd::Say(..))
+        // Proot — тоже только администраторам: запросы к платному API стоят денег
+        matches!(self, BotCmd::Start(_) | BotCmd::Stop(_) | BotCmd::Restart(_) | BotCmd::Backup(_) | BotCmd::Say(..) | BotCmd::Proot(_))
     }
     /// Нужна ли кнопка подтверждения.
     pub fn needs_confirm(&self) -> bool {

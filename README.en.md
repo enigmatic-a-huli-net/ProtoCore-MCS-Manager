@@ -84,6 +84,11 @@ The interface is available in Russian and English (Settings → Language). Scree
 - **Pack for players** — export a `.mrpack` with the same mods.
 
 ### When something breaks
+- **Proot — AI assistant.** Ask in the “Proot” tab: “why can't my friends join?”, “why did the server crash?”.
+  Proot reads logs, configs, mods and player lists itself, explains the cause in plain words and proposes a fix —
+  applied only after you click “Apply”. Works with local **Ollama** (free, offline) or a key for
+  **OpenAI-compatible** services (OpenAI, OpenRouter, DeepSeek, Groq, LM Studio), **Anthropic** or **Google Gemini**.
+  IP addresses and passwords are hidden before sending. In Telegram — `/proot`.
 - **Diagnostics** — common errors from crash reports and logs as cards, the guilty mod, a compact log
   to paste into a chat. **Auto-quarantine** disables the mod that crashed the server.
 - **Mod bisect** — finds the mod that crashes the server using a test copy (own world and port).
@@ -100,8 +105,12 @@ The interface is available in Russian and English (Settings → Language). Scree
   server change log.
 
 ### Players, network, notifications
-- **Players** — who is online and for how long, OP / whitelist / kick / ban buttons, possible alts
-  by shared IP (IPs can be stored hashed only), chat and command log.
+- **Players** — who is online and for how long, possible alts by shared IP (IPs can be stored hashed only),
+  chat and command log. **Player card**: join history, admin note, their reports and, when online — health,
+  position, game mode and inventory. **Actions**: OP, whitelist, game mode, teleport, give items, heal,
+  private message, kick, **temporary ban** (lifted automatically) and permanent ban. **Custom buttons** with commands
+  like `give {player} minecraft:bread 16`, **bulk actions** for several players, a weekly **online chart**.
+  **Join requests**: who was stopped by the whitelist — with a “Let in” button in the manager and in Telegram.
 - **Network** — packet loss and latency graph, address for friends, open-port check, UPnP,
   CGNAT detection with a tunnel hint.
 - **Notifications** to Telegram and Discord: crash, low TPS, low disk, backup failure.
@@ -110,7 +119,7 @@ The interface is available in Russian and English (Settings → Language). Scree
   `/repo <type> <text>`. Installed automatically: a server-side mod for Forge, NeoForge and Fabric (1.16.5–26.x, the
   manager picks the build for the server's version; players download nothing) or a plugin for Paper/Spigot.
   Players get a reminder when the console shows an error. Reports with filters and statuses in the Reports tab.
-- **Telegram bot** — `/status`, `/players`, `/run`, `/stop`, `/restart`, `/backup`, `/say`.
+- **Telegram bot** — `/status`, `/players`, `/run`, `/stop`, `/restart`, `/backup`, `/say`, `/proot`.
   Only admins can control servers; dangerous commands need a button confirmation.
 
 ### Convenience
@@ -122,7 +131,7 @@ The interface is available in Russian and English (Settings → Language). Scree
 
 - **Signed updates.** Every release is signed with an Ed25519 key in GitHub Actions; the manager
   verifies it with the embedded public key and refuses a tampered file.
-- **Encrypted secrets.** Telegram/Discord tokens and the CurseForge key are stored in `config.json`
+- **Encrypted secrets.** Telegram/Discord tokens, the CurseForge key and the AI key are stored in `config.json`
   encrypted with Windows DPAPI — a copied manager folder can't read them on another PC.
 - **The bot** answers only its own chat, only admins can control servers, commands are rate-limited.
 - **Nothing is deleted silently**: disabled mods/plugins go to `*_disabled/`, old versions to `*_old/`,

@@ -1,10 +1,11 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import ColorInput from "./ColorInput.svelte";
-  import { api, DEFAULT_NOTIFY, DEFAULT_SOUNDS, type NotifySettings, type SoundKind, type SoundSettings, type Theme } from "../lib/api";
+  import { api, AI_URLS, DEFAULT_AI, DEFAULT_NOTIFY, DEFAULT_SOUNDS, type AiProvider, type AiSettings, type NotifySettings, type SoundKind, type SoundSettings, type Theme } from "../lib/api";
   import { app, t, toast, fail } from "../lib/store.svelte";
   import { applyTheme, ACCENTS, DEFAULT_THEME, BUILTIN_PRESETS } from "../lib/theme";
   import { logo } from "../lib/brand";
+  import type { Key } from "../lib/i18n";
 
   const c = app.config!;
   let lang = $state(c.language);
@@ -57,6 +58,51 @@
     try {
       await api.checkCfKey(cfKey);
       toast(t("set.cfOk"), "ok");
+    } catch (e) {
+      fail(e);
+    }
+  }
+
+  // ---- ИИ-помощник Proot
+  let ai = $state<AiSettings>({ ...DEFAULT_AI, ...(c.ai ?? {}) });
+  let models = $state<string[]>([]);
+  let aiBusy = $state(false);
+  function setProvider(p: AiProvider) {
+    if (ai.provider === p) return;
+    ai.provider = p;
+    ai.base_url = "";
+    ai.model = "";
+    models = [];
+  }
+  async function loadModels() {
+    aiBusy = true;
+    try {
+      models = await api.prootModels($state.snapshot(ai) as AiSettings);
+      if (!models.length) toast(t("ai.noModels"), "info");
+      else if (!ai.model) ai.model = models[0];
+    } catch (e) {
+      fail(e);
+    } finally {
+      aiBusy = false;
+    }
+  }
+  async function testAi() {
+    aiBusy = true;
+    try {
+      const r = await api.prootTest($state.snapshot(ai) as AiSettings);
+      toast(t("ai.testOk", { r }), "ok");
+    } catch (e) {
+      fail(e);
+    } finally {
+      aiBusy = false;
+    }
+  }
+  async function saveAi() {
+    try {
+      const snap = $state.snapshot(ai) as AiSettings;
+      await api.prootSaveSettings(snap);
+      app.config!.ai = snap;
+      toast(t("set.saved"), "ok");
     } catch (e) {
       fail(e);
     }
@@ -302,6 +348,39 @@
   </section>
 
   <section class="panel">
+    <h3>{t("ai.title")}</h3>
+    <p class="muted small" style="margin:0">{t("ai.text")}</p>
+    <label class="check"><input type="checkbox" bind:checked={ai.enabled} />{t("ai.enable")}</label>
+    <div class="prov">
+      {#each [["ollama", "Ollama"], ["openai", t("ai.openai")], ["anthropic", "Anthropic (Claude)"], ["gemini", "Google Gemini"]] as [id, label]}
+        <button type="button" class="btn sm" class:primary={ai.provider === id} onclick={() => setProvider(id as AiProvider)}>{label}</button>
+      {/each}
+    </div>
+    <p class="muted small" style="margin:0">{t(("ai.hint." + ai.provider) as Key)}</p>
+    <div class="grid">
+      <label class="field"><span>{t("ai.url")}</span><input bind:value={ai.base_url} placeholder={AI_URLS[ai.provider]} /></label>
+      {#if ai.provider !== "ollama"}
+        <label class="field"><span>{t("ai.key")}</span><input type="password" bind:value={ai.api_key} autocomplete="off" placeholder={ai.provider === "openai" ? "sk-…" : ai.provider === "anthropic" ? "sk-ant-…" : "AIza…"} /></label>
+      {/if}
+      <label class="field"><span>{t("ai.model")}</span>
+        <div class="row">
+          <input class="grow" list="ai-models" bind:value={ai.model} placeholder={t("ai.modelPh")} />
+          <datalist id="ai-models">{#each models as m}<option value={m}></option>{/each}</datalist>
+          <button type="button" class="btn sm" disabled={aiBusy || (ai.provider !== "ollama" && !ai.api_key.trim())} onclick={loadModels}>{aiBusy ? "…" : t("ai.load")}</button>
+        </div>
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" bind:checked={ai.allow_actions} />{t("ai.actions")}</label>
+    <label class="check"><input type="checkbox" bind:checked={ai.redact} />{t("ai.redact")}</label>
+    <label class="check"><input type="checkbox" bind:checked={ai.telegram} disabled={!nt.telegram_bot} />{t("ai.telegram")}</label>
+    <p class="muted small" style="margin:0">{t("ai.privacy")}</p>
+    <div class="row">
+      <button type="button" class="btn sm" disabled={aiBusy || !ai.model.trim()} onclick={testAi}><Icon name="chevron" size={13} />{t("ai.test")}</button>
+      <button type="button" class="btn sm primary" onclick={saveAi}>{t("ai.save")}</button>
+    </div>
+  </section>
+
+  <section class="panel">
     <h3>{t("nt.title")}</h3>
     <p class="muted small" style="margin:0">{t("nt.text")}</p>
     <div class="grid">
@@ -365,6 +444,7 @@
   .page { flex: 1; padding: 22px 26px; display: grid; align-content: start; gap: 16px; max-width: 820px; }
   h1 { font-size: 1.35em; }
   section { padding: 18px 20px; display: grid; gap: 14px; }
+  .prov { display: flex; flex-wrap: wrap; gap: 8px; }
   .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; }
   .seg { display: flex; padding: 3px; background: var(--surface-2); border-radius: calc(var(--radius) * 0.8); width: max-content; }
   .seg button { padding: 5px 14px; border: 0; border-radius: calc(var(--radius) * 0.6); background: none; color: var(--muted); font: inherit; cursor: pointer; }

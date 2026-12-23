@@ -4,6 +4,7 @@
   import Icon from "./Icon.svelte";
   import Console from "./tabs/Console.svelte";
   import Diagnostics from "./tabs/Diagnostics.svelte";
+  import Proot from "./tabs/Proot.svelte";
   import Mods from "./tabs/Mods.svelte";
   import Plugins from "./tabs/Plugins.svelte";
   import Backups from "./tabs/Backups.svelte";
@@ -107,6 +108,7 @@
       { id: "players", icon: "user", show: server.core !== "unknown" },
       { id: "network", icon: "link", show: !simple },
       { id: "diag", icon: "alert", show: true },
+      { id: "proot", icon: "spark", show: true },
       { id: "mods", icon: "puzzle", show: supportsMods(server.core) || server.core === "unknown" },
       { id: "plugins", icon: "plug", show: supportsPlugins(server.core) },
       { id: "backups", icon: "archive", show: true },
@@ -212,6 +214,7 @@
   <div class="content">
     {#if app.tab === "console"}<Console {server} />
     {:else if app.tab === "diag"}<Diagnostics {server} />
+    {:else if app.tab === "proot"}<Proot {server} />
     {:else if app.tab === "network"}<Network {server} />
     {:else if app.tab === "players"}<Players {server} />
     {:else if app.tab === "mods"}<Mods {server} />

@@ -17,6 +17,7 @@
 //! Интерфейс (src-tauri + ui) только вызывает функции отсюда.
 
 pub mod advice;
+pub mod ai;
 pub mod analyze;
 pub mod backup;
 pub mod bisect;

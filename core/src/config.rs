@@ -353,6 +353,20 @@ pub struct ServerEntry {
     pub schedule: ScheduleSettings,
     /// Баг-трекер для игроков (/report)
     pub report: crate::reports::ReportSettings,
+    /// Свои кнопки в меню игрока: команда с {player}
+    pub player_buttons: Vec<PlayerButton>,
+    /// Сообщать в Telegram, когда белый список не пустил игрока (с кнопкой «Пустить»)
+    pub wl_requests: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlayerButton {
+    pub label: String,
+    /// «give {player} minecraft:bread 16» — без слэша
+    pub command: String,
+    /// Спрашивать подтверждение перед выполнением
+    #[serde(default)]
+    pub confirm: bool,
 }
 
 impl Default for ServerEntry {
@@ -371,6 +385,8 @@ impl Default for ServerEntry {
             auto_restart: false,
             schedule: ScheduleSettings::default(),
             report: Default::default(),
+            player_buttons: vec![],
+            wl_requests: true,
         }
     }
 }
@@ -430,6 +446,8 @@ pub struct Config {
     pub ip_salt: String,
     /// Уведомления в Telegram / Discord
     pub notify: crate::notify::NotifySettings,
+    /// ИИ-помощник Proot
+    pub ai: crate::ai::AiSettings,
     /// Последний выбранный сервер
     pub selected: String,
     pub servers: Vec<ServerEntry>,
@@ -453,6 +471,7 @@ impl Default for Config {
             hash_player_ips: false,
             ip_salt: String::new(),
             notify: Default::default(),
+            ai: Default::default(),
             selected: String::new(),
             servers: vec![],
         }
@@ -490,6 +509,7 @@ impl Config {
         c.curseforge_key = protect(&c.curseforge_key);
         c.notify.telegram_token = protect(&c.notify.telegram_token);
         c.notify.discord_webhook = protect(&c.notify.discord_webhook);
+        c.ai.api_key = protect(&c.ai.api_key);
         c
     }
 
@@ -498,6 +518,7 @@ impl Config {
         self.curseforge_key = unprotect(&self.curseforge_key);
         self.notify.telegram_token = unprotect(&self.notify.telegram_token);
         self.notify.discord_webhook = unprotect(&self.notify.discord_webhook);
+        self.ai.api_key = unprotect(&self.ai.api_key);
         self
     }
 

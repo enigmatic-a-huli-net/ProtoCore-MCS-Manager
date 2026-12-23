@@ -96,6 +96,271 @@ pub struct PlayerDb {
     /// Если задано — IP хранятся только хэшем (для поиска твинков этого достаточно)
     #[serde(skip)]
     pub ip_salt: Option<String>,
+    /// Заметки администратора об игроках
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
+    /// Временные баны: имя → до какого времени (менеджер сам снимет бан)
+    #[serde(default)]
+    pub tempbans: BTreeMap<String, TempBan>,
+    /// Онлайн раз в 5 минут: (время, игроков) — для графика за 30 дней
+    #[serde(default)]
+    pub samples: VecDeque<(i64, u16)>,
+    /// Кого не пустил белый список (заявки на вход)
+    #[serde(default)]
+    pub requests: VecDeque<WlRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TempBan {
+    pub until: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WlRequest {
+    pub name: String,
+    pub ts: i64,
+    /// сколько раз пытался зайти
+    pub tries: u32,
+}
+
+const SAMPLES_CAP: usize = 30 * 24 * 12;
+const REQUESTS_CAP: usize = 50;
+
+impl PlayerDb {
+    /// Записать онлайн (не чаще раза в 4 минуты).
+    pub fn sample(&mut self, t: i64, online: usize) -> bool {
+        if self.samples.back().map(|(ts, _)| t - ts < 240).unwrap_or(false) {
+            return false;
+        }
+        self.samples.push_back((t, online.min(u16::MAX as usize) as u16));
+        while self.samples.len() > SAMPLES_CAP {
+            self.samples.pop_front();
+        }
+        true
+    }
+
+    /// Игрока не пустил белый список. true — новая заявка (о ней стоит сообщить).
+    pub fn request(&mut self, name: &str, t: i64) -> bool {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.name.eq_ignore_ascii_case(name)) {
+            // сервер пишет об одном отказе двумя строками («Disconnecting…» и «lost connection…»)
+            if t - r.ts < 5 {
+                return false;
+            }
+            r.tries += 1;
+            let fresh = t - r.ts > 3600;
+            r.ts = t;
+            return fresh;
+        }
+        self.requests.push_back(WlRequest { name: name.to_string(), ts: t, tries: 1 });
+        while self.requests.len() > REQUESTS_CAP {
+            self.requests.pop_front();
+        }
+        true
+    }
+
+    pub fn drop_request(&mut self, name: &str) {
+        self.requests.retain(|r| !r.name.eq_ignore_ascii_case(name));
+    }
+
+    /// Истёкшие временные баны (их надо снять командой pardon).
+    pub fn expired_bans(&self, t: i64) -> Vec<String> {
+        self.tempbans.iter().filter(|(_, b)| b.until <= t).map(|(n, _)| n.clone()).collect()
+    }
+}
+
+/// Строка «не пустил белый список» → имя игрока.
+/// Vanilla/Paper: «Disconnecting Steve (/1.2.3.4:5): You are not white-listed on this server!»,
+/// новые версии: «Steve (/1.2.3.4:5) lost connection: You are not whitelisted on this server!»
+pub fn whitelist_reject(line: &str) -> Option<String> {
+    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    let low = line.to_lowercase();
+    if !(low.contains("not white-listed") || low.contains("not whitelisted")) {
+        return None;
+    }
+    let rs = R.get_or_init(|| {
+        [
+            re(r"name=([A-Za-z0-9_]{2,16})[,\]]"),
+            re(r"Disconnecting ([A-Za-z0-9_]{2,16}) \(/"),
+            re(r"([A-Za-z0-9_]{2,16}) \(/[^)]*\) lost connection"),
+        ]
+    });
+    rs.iter().find_map(|r| r.captures(line).map(|c| c[1].to_string()))
+}
+
+/// Что видно о игроке онлайн (`data get entity <ник>`).
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct Live {
+    pub health: Option<f32>,
+    pub food: Option<i32>,
+    pub xp_level: Option<i32>,
+    pub pos: Option<[f64; 3]>,
+    pub dimension: String,
+    /// 0 выживание, 1 творческий, 2 приключение, 3 наблюдатель
+    pub gamemode: Option<i32>,
+    pub inventory: Vec<InvItem>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct InvItem {
+    pub slot: i32,
+    pub id: String,
+    pub count: i32,
+}
+
+/// Разбор вывода `data get entity <ник>` (SNBT в одну строку).
+pub fn parse_entity(text: &str) -> Live {
+    static NUM: OnceLock<Regex> = OnceLock::new();
+    static POS: OnceLock<Regex> = OnceLock::new();
+    static DIM: OnceLock<Regex> = OnceLock::new();
+    let num = NUM.get_or_init(|| re(r"\b(Health|foodLevel|XpLevel|playerGameType):\s*(-?[0-9.]+)[bsfdL]?"));
+    let mut l = Live::default();
+    for c in num.captures_iter(text) {
+        let v: f64 = c[2].parse().unwrap_or(0.0);
+        match &c[1] {
+            "Health" => l.health = Some(v as f32),
+            "foodLevel" => l.food = Some(v as i32),
+            "XpLevel" => l.xp_level = Some(v as i32),
+            _ => l.gamemode = Some(v as i32),
+        }
+    }
+    if let Some(c) = POS.get_or_init(|| re(r"\bPos:\s*\[\s*(-?[0-9.]+)d?,\s*(-?[0-9.]+)d?,\s*(-?[0-9.]+)d?")).captures(text) {
+        l.pos = Some([c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0.0)]);
+    }
+    if let Some(c) = DIM.get_or_init(|| re(r#"\bDimension:\s*"([^"]+)""#)).captures(text) {
+        l.dimension = c[1].to_string();
+    }
+    // Inventory: [{Slot: 0b, id: "minecraft:stone", count: 64}, …] — в старых версиях Count: 64b
+    if let Some(start) = text.find("Inventory: [") {
+        let inv = &text[start..];
+        // идём по объектам верхнего уровня списка
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for ch in inv["Inventory: [".len()..].chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    if depth == 1 {
+                        cur.clear();
+                        continue;
+                    }
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(it) = inv_item(&cur) {
+                            l.inventory.push(it);
+                        }
+                        continue;
+                    }
+                }
+                ']' if depth == 0 => break,
+                _ => {}
+            }
+            if depth >= 1 {
+                cur.push(ch);
+            }
+        }
+    }
+    l
+}
+
+fn inv_item(obj: &str) -> Option<InvItem> {
+    static SLOT: OnceLock<Regex> = OnceLock::new();
+    static ID: OnceLock<Regex> = OnceLock::new();
+    static CNT: OnceLock<Regex> = OnceLock::new();
+    // только поля верхнего уровня объекта: вложенные (components) вырезаем
+    let mut top = String::new();
+    let mut d = 0;
+    for ch in obj.chars() {
+        match ch {
+            '{' | '[' => d += 1,
+            '}' | ']' => d -= 1,
+            _ if d == 0 => top.push(ch),
+            _ => {}
+        }
+    }
+    let slot = SLOT.get_or_init(|| re(r"\bSlot:\s*(-?\d+)b?")).captures(&top)?[1].parse().ok()?;
+    let id = ID.get_or_init(|| re(r#"\bid:\s*"([^"]+)""#)).captures(&top)?[1].to_string();
+    let count = CNT.get_or_init(|| re(r"\b[Cc]ount:\s*(\d+)b?")).captures(&top).and_then(|c| c[1].parse().ok()).unwrap_or(1);
+    Some(InvItem { slot, id, count })
+}
+
+/// Команда серверу для действия с игроком (имя и аргументы проверяются).
+pub fn action_command(action: &str, name: &str, arg: &str) -> std::result::Result<String, String> {
+    let needs_name = !matches!(action, "whitelist_on" | "whitelist_off");
+    if needs_name && !valid_name(name) {
+        return Err("недопустимое имя игрока".into());
+    }
+    let arg: String = arg.chars().filter(|c| !c.is_control()).take(200).collect();
+    let arg = arg.trim();
+    let item_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_:./-".contains(c));
+    Ok(match action {
+        "op" => format!("op {name}"),
+        "deop" => format!("deop {name}"),
+        "kick" => format!("kick {name} {arg}").trim().to_string(),
+        "ban" | "tempban" => format!("ban {name} {arg}").trim().to_string(),
+        "pardon" => format!("pardon {name}"),
+        "whitelist_add" => format!("whitelist add {name}"),
+        "whitelist_remove" => format!("whitelist remove {name}"),
+        "whitelist_on" => "whitelist on".into(),
+        "whitelist_off" => "whitelist off".into(),
+        "gm_survival" => format!("gamemode survival {name}"),
+        "gm_creative" => format!("gamemode creative {name}"),
+        "gm_adventure" => format!("gamemode adventure {name}"),
+        "gm_spectator" => format!("gamemode spectator {name}"),
+        "tp_to" => {
+            if !valid_name(arg) {
+                return Err("укажи ник игрока, к которому телепортировать".into());
+            }
+            format!("tp {name} {arg}")
+        }
+        "tp_pos" => {
+            let parts: Vec<&str> = arg.split_whitespace().collect();
+            if parts.len() != 3 || !parts.iter().all(|p| p.trim_start_matches(['~', '-']).replace('.', "").chars().all(|c| c.is_ascii_digit())) {
+                return Err("координаты: три числа через пробел, например 0 80 0".into());
+            }
+            format!("tp {name} {}", parts.join(" "))
+        }
+        "tell" => {
+            if arg.is_empty() {
+                return Err("пустое сообщение".into());
+            }
+            format!("tell {name} {arg}")
+        }
+        "give" => {
+            let mut it = arg.split_whitespace();
+            let item = it.next().unwrap_or("");
+            let count: u32 = it.next().and_then(|c| c.parse().ok()).unwrap_or(1).clamp(1, 6400);
+            if !item_ok(item) {
+                return Err("предмет: id вида minecraft:diamond".into());
+            }
+            let item = if item.contains(':') { item.to_string() } else { format!("minecraft:{item}") };
+            format!("give {name} {item} {count}")
+        }
+        "xp" => {
+            let n: i32 = arg.parse().map_err(|_| "уровни — число".to_string())?;
+            format!("xp add {name} {} levels", n.clamp(-10000, 10000))
+        }
+        "heal" => format!("effect give {name} minecraft:instant_health 1 20"),
+        "feed" => format!("effect give {name} minecraft:saturation 1 20"),
+        "clear_effects" => format!("effect clear {name}"),
+        "clear_inventory" => format!("clear {name}"),
+        "kill" => format!("kill {name}"),
+        _ => return Err("неизвестное действие".into()),
+    })
+}
+
+/// Своя кнопка: шаблон команды с {player}.
+pub fn custom_command(template: &str, name: &str) -> std::result::Result<String, String> {
+    if !valid_name(name) {
+        return Err("недопустимое имя игрока".into());
+    }
+    let t = template.trim().trim_start_matches('/');
+    if t.is_empty() || t.contains(['\n', '\r']) {
+        return Err("пустая или многострочная команда".into());
+    }
+    Ok(t.replace("{player}", name).replace("{name}", name))
 }
 
 fn is_local_ip(ip: &str) -> bool {
@@ -305,6 +570,56 @@ pub fn lists(server_dir: &Path) -> ServerLists {
 pub fn valid_name(n: &str) -> bool {
     let n = n.strip_prefix('.').unwrap_or(n);
     (2..=16).contains(&n.len()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests_v2 {
+    use super::*;
+
+    #[test]
+    fn wl_reject() {
+        assert_eq!(whitelist_reject("[12:00:00] [Server thread/INFO]: Disconnecting Steve (/1.2.3.4:5555): You are not white-listed on this server!").as_deref(), Some("Steve"));
+        assert_eq!(whitelist_reject("[12:00:00 INFO]: Alex_2 (/1.2.3.4:5555) lost connection: You are not whitelisted on this server!").as_deref(), Some("Alex_2"));
+        assert_eq!(whitelist_reject("[12:00:00] [Server thread/INFO]: Disconnecting com.mojang.authlib.GameProfile@1[id=<null>,name=Bob,properties={}] (/1.2.3.4:1): You are not white-listed on this server!").as_deref(), Some("Bob"));
+        assert_eq!(whitelist_reject("[12:00:00] [Server thread/INFO]: <Steve> You are not white-listed lol"), None);
+    }
+
+    #[test]
+    fn entity() {
+        let t = r#"Steve has the following entity data: {Health: 17.5f, foodLevel: 18, XpLevel: 7, playerGameType: 0, Dimension: "minecraft:the_nether", Pos: [12.5d, 64.0d, -3.25d], Inventory: [{count: 1, Slot: 0b, components: {"minecraft:damage": 5, "minecraft:enchantments": {levels: {"minecraft:sharpness": 3}}}, id: "minecraft:diamond_sword"}, {Slot: 1b, id: "minecraft:cobblestone", count: 64}, {Slot: 103b, id: "minecraft:iron_helmet", Count: 1b}], SelectedItemSlot: 0}"#;
+        let l = parse_entity(t);
+        assert_eq!(l.health, Some(17.5));
+        assert_eq!(l.food, Some(18));
+        assert_eq!(l.gamemode, Some(0));
+        assert_eq!(l.dimension, "minecraft:the_nether");
+        assert_eq!(l.pos, Some([12.5, 64.0, -3.25]));
+        assert_eq!(l.inventory.len(), 3, "{:?}", l.inventory);
+        assert_eq!(l.inventory[0], InvItem { slot: 0, id: "minecraft:diamond_sword".into(), count: 1 });
+        assert_eq!(l.inventory[1].count, 64);
+        assert_eq!(l.inventory[2].slot, 103);
+    }
+
+    #[test]
+    fn actions() {
+        assert_eq!(action_command("give", "Steve", "diamond 5").unwrap(), "give Steve minecraft:diamond 5");
+        assert!(action_command("give", "Steve", "diamond; op me").is_err());
+        assert!(action_command("op", "Steve; stop", "").is_err());
+        assert_eq!(action_command("tp_pos", "Steve", "0 80 -12.5").unwrap(), "tp Steve 0 80 -12.5");
+        assert!(action_command("tp_pos", "Steve", "0 80").is_err());
+        assert_eq!(action_command("gm_creative", "Steve", "").unwrap(), "gamemode creative Steve");
+        assert_eq!(custom_command("/give {player} bread 16", "Steve").unwrap(), "give Steve bread 16");
+        assert!(custom_command("say a\nstop", "Steve").is_err());
+        let mut db = PlayerDb::default();
+        assert!(db.request("Steve", 1000));
+        assert!(!db.request("steve", 1002), "дубль той же попытки");
+        assert_eq!(db.requests[0].tries, 1);
+        assert!(!db.request("steve", 1100));
+        assert!(db.request("Steve", 5000));
+        assert!(db.sample(0, 3));
+        assert!(!db.sample(100, 3));
+        db.tempbans.insert("Bob".into(), TempBan { until: 50, reason: String::new() });
+        assert_eq!(db.expired_bans(60), vec!["Bob".to_string()]);
+    }
 }
 
 #[cfg(test)]

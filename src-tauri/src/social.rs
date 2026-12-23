@@ -34,6 +34,8 @@ pub struct Social {
     pub report_active: Mutex<HashSet<String>>,
     /// баг-трекер: уже известные репорты (чтобы уведомлять только о новых)
     seen_reports: Mutex<HashMap<String, HashSet<String>>>,
+    /// заявки на вход из Telegram: nonce → (сервер, ник, когда)
+    wl_pending: Mutex<HashMap<String, (String, String, Instant)>>,
 }
 
 /// Ошибка в консоли → плагин баг-трекера показывает игрокам напоминание (не чаще кулдауна).
@@ -217,6 +219,10 @@ fn mark(app: &AppHandle, id: &str) {
     app.state::<Social>().dirty.lock().unwrap().insert(id.to_string());
 }
 
+pub fn mark_dirty(app: &AppHandle, id: &str) {
+    mark(app, id);
+}
+
 /// Сохранить изменённые базы игроков (вызывается планировщиком).
 pub fn flush(app: &AppHandle) {
     let ids: Vec<String> = app.state::<Social>().dirty.lock().unwrap().drain().collect();
@@ -247,6 +253,13 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
     let mut joined = Vec::new();
     let mut changed = false;
     for l in lines {
+        if let Some(name) = pcm_core::players::whitelist_reject(&l.text) {
+            let fresh = with_db(app, id, |db| db.request(&name, chrono::Utc::now().timestamp()));
+            changed = true;
+            if fresh {
+                wl_request_notify(app, id, &name);
+            }
+        }
         if let Some(ev) = pcm_core::players::parse(&l.text) {
             if let Event::Join { name } = &ev {
                 joined.push(name.clone());
@@ -266,6 +279,28 @@ pub fn on_log(app: &AppHandle, id: &str, lines: &[LogLine]) {
             notify(app, &format!("join:{id}:{p}"), Duration::from_secs(60), format!("👋 {p} зашёл на «{n}»"));
         }
     }
+}
+
+/// Белый список не пустил игрока — спросить в Telegram, пустить ли.
+fn wl_request_notify(app: &AppHandle, id: &str, name: &str) {
+    let c = app.state::<AppState>().config.lock().unwrap().clone();
+    let Some(s) = c.server(id) else { return };
+    if !s.wl_requests || !c.notify.telegram_ready() {
+        return;
+    }
+    let nonce = pcm_core::util::short_id();
+    {
+        let social = app.state::<Social>();
+        let mut p = social.wl_pending.lock().unwrap();
+        p.retain(|_, v| v.2.elapsed() < Duration::from_secs(86_400));
+        p.insert(nonce.clone(), (id.to_string(), name.to_string(), Instant::now()));
+    }
+    let _ = notify::telegram_send_buttons(
+        &c.notify.telegram_token,
+        &c.notify.telegram_chat,
+        &format!("🚪 {name} хочет зайти на «{}», но его нет в белом списке", s.name),
+        &[("✅ Пустить", format!("wl:{nonce}")), ("✖ Нет", format!("wln:{nonce}"))],
+    );
 }
 
 pub fn on_status(app: &AppHandle, id: &str, info: &StatusInfo) {
@@ -397,6 +432,7 @@ fn handle(app: &AppHandle, cmd: BotCmd) -> String {
         BotCmd::Id => String::new(), // обрабатывается в цикле бота
         BotCmd::Status => status_text(app),
         BotCmd::Unknown(c) => format!("Не знаю команду /{c}. /help — список команд"),
+        BotCmd::Proot(_) => String::new(), // обрабатывается в process — ответ уходит в тот же чат
         BotCmd::Players(q) => match find_server(app, q.as_deref()) {
             Ok(s) => {
                 let p = state.pm.status(&s.id).players;
@@ -501,6 +537,38 @@ fn process(app: &AppHandle, s: &notify::NotifySettings, u: notify::Update) {
 
     // нажатие кнопки подтверждения
     if let Some((cb_id, data, msg_id)) = u.callback {
+        // заявка на вход
+        if let Some((kind @ ("wl" | "wln"), nonce)) = data.split_once(':') {
+            if !allowed {
+                notify::telegram_answer(token, &cb_id, "Только для администраторов");
+                return;
+            }
+            let Some((sid, name, _)) = app.state::<Social>().wl_pending.lock().unwrap().remove(nonce) else {
+                notify::telegram_answer(token, &cb_id, "Устарело");
+                return;
+            };
+            let sname = server_name(app, &sid);
+            if kind == "wln" {
+                with_db(app, &sid, |db| db.drop_request(&name));
+                mark(app, &sid);
+                notify::telegram_answer(token, &cb_id, "Ок");
+                notify::telegram_edit(token, &u.chat, msg_id, &format!("✖ {name} не пущен на «{sname}» ({})", u.from_name));
+                return;
+            }
+            let st = app.state::<AppState>();
+            let text = match st.pm.send(&sid, &format!("whitelist add {name}")) {
+                Ok(()) => {
+                    audit(app, &sid, &format!("whitelist add {name}"), "bot");
+                    with_db(app, &sid, |db| db.drop_request(&name));
+                    mark(app, &sid);
+                    format!("✅ {name} добавлен в белый список «{sname}» ({}) — можно заходить", u.from_name)
+                }
+                Err(e) => format!("Не получилось: {e} (сервер должен быть запущен)"),
+            };
+            notify::telegram_answer(token, &cb_id, "Ок");
+            notify::telegram_edit(token, &u.chat, msg_id, &text);
+            return;
+        }
         let (ok, nonce) = match data.split_once(':') {
             Some(("ok", n)) => (true, n.to_string()),
             Some(("no", n)) => (false, n.to_string()),
@@ -572,10 +640,42 @@ fn process(app: &AppHandle, s: &notify::NotifySettings, u: notify::Update) {
         );
         return;
     }
+    if let BotCmd::Proot(text) = &cmd {
+        let reply = proot_bot(app, &u.chat, text);
+        let _ = notify::telegram_send(token, &u.chat, &reply);
+        return;
+    }
     let reply = handle(app, cmd);
     if !reply.is_empty() {
         let _ = notify::telegram_send(token, &u.chat, &reply);
     }
+}
+
+/// /proot <сервер> <вопрос>: ответ приходит отдельным сообщением, когда модель додумает.
+fn proot_bot(app: &AppHandle, chat: &str, text: &str) -> String {
+    let ai = app.state::<AppState>().config.lock().unwrap().ai.clone();
+    if !ai.enabled || !ai.telegram {
+        return "ИИ-помощник в Telegram выключен (настройки менеджера → ИИ-помощник Proot)".into();
+    }
+    let mut it = text.trim().splitn(2, char::is_whitespace);
+    let q = it.next().map(String::from);
+    let question = it.next().unwrap_or("").trim().to_string();
+    let s = match find_server(app, q.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    if question.is_empty() {
+        return "Напиши вопрос: /proot 1 почему друзья не могут зайти?".into();
+    }
+    let (app2, chat) = (app.clone(), chat.to_string());
+    let ack = format!("🤖 Proot думает над вопросом про «{}»…", s.name);
+    std::thread::spawn(move || {
+        let reply = crate::proot::ask_readonly(&app2, &s.id, &question).unwrap_or_else(|e| format!("Ошибка: {e}"));
+        let token = app2.state::<AppState>().config.lock().unwrap().notify.telegram_token.clone();
+        let text: String = format!("🤖 Proot · «{}»\n\n{reply}", s.name).chars().take(4000).collect();
+        let _ = notify::telegram_send(&token, &chat, &text);
+    });
+    ack
 }
 
 pub fn start_bot(app: AppHandle) {

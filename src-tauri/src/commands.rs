@@ -17,14 +17,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::state::{AppState, BusyGuard};
 
-type R<T> = Result<T, String>;
+pub type R<T> = Result<T, String>;
 
 fn e<E: ToString>(err: E) -> String {
     err.to_string()
 }
 
 /// Запускает замыкание в фоне и ждёт результат, не блокируя окно.
-async fn bg<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
+pub async fn bg<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(e)?
 }
 
@@ -1388,6 +1388,10 @@ pub struct PlayersInfo {
     shared_ips: Vec<(String, Vec<String>)>,
     chat: Vec<pcm_core::players::ChatLine>,
     audit: Vec<pcm_core::players::AuditLine>,
+    requests: Vec<pcm_core::players::WlRequest>,
+    tempbans: std::collections::BTreeMap<String, pcm_core::players::TempBan>,
+    /// онлайн за последние 7 дней (время, игроков)
+    samples: Vec<(i64, u16)>,
 }
 
 #[tauri::command]
@@ -1397,12 +1401,16 @@ pub async fn players_info(app: AppHandle, id: String) -> R<PlayersInfo> {
         let s = server_of(&state, &id)?;
         let st = state.pm.status(&id);
         let lists = pcm_core::players::lists(&s.dir());
-        let (players, shared, chat, audit) = crate::social::with_db(&app, &id, |db| {
+        let week = chrono::Utc::now().timestamp() - 7 * 86_400;
+        let (players, shared, chat, audit, requests, tempbans, samples) = crate::social::with_db(&app, &id, |db| {
             (
                 db.players.clone(),
                 db.shared_ips(),
                 db.chat.iter().rev().take(200).cloned().collect::<Vec<_>>(),
                 db.audit.iter().rev().take(100).cloned().collect::<Vec<_>>(),
+                db.requests.iter().rev().cloned().collect::<Vec<_>>(),
+                db.tempbans.clone(),
+                db.samples.iter().filter(|(t, _)| *t >= week).cloned().collect::<Vec<_>>(),
             )
         });
         let lower = |v: &[String]| v.iter().map(|x| x.to_lowercase()).collect::<std::collections::HashSet<_>>();
@@ -1434,33 +1442,167 @@ pub async fn players_info(app: AppHandle, id: String) -> R<PlayersInfo> {
             shared_ips: shared,
             chat,
             audit,
+            requests,
+            tempbans,
+            samples,
         })
     })
     .await
 }
 
-/// Действие с игроком: команда серверу. Имя проверяется, чтобы нельзя было подставить лишнее.
+/// Действие с игроком: команда серверу. Имя и аргументы проверяются, чтобы нельзя было подставить лишнее.
+/// `minutes` — для временного бана.
+fn do_player_action(app: &AppHandle, id: &str, action: &str, name: &str, arg: &str, minutes: u32) -> R<String> {
+    let state = app.state::<AppState>();
+    let mut arg = arg.to_string();
+    if action == "tempban" {
+        let mins = minutes.clamp(1, 60 * 24 * 365);
+        let until = chrono::Local::now() + chrono::Duration::minutes(mins as i64);
+        let when = until.format("%d.%m %H:%M").to_string();
+        let reason = arg.trim().to_string();
+        arg = if reason.is_empty() { format!("Временный бан до {when}") } else { format!("{reason} (до {when})") };
+        crate::social::with_db(app, id, |db| {
+            db.tempbans.insert(name.to_string(), pcm_core::players::TempBan { until: until.timestamp(), reason });
+        });
+        crate::social::mark_dirty(app, id);
+    }
+    let cmd = pcm_core::players::action_command(action, name, &arg)?;
+    if action == "pardon" {
+        crate::social::with_db(app, id, |db| db.tempbans.remove(name));
+        crate::social::mark_dirty(app, id);
+    }
+    if action == "whitelist_add" {
+        crate::social::with_db(app, id, |db| db.drop_request(name));
+        crate::social::mark_dirty(app, id);
+    }
+    state.pm.system(id, format!("> {cmd}"));
+    crate::social::audit(app, id, &cmd, "console");
+    state.pm.send(id, &cmd).map_err(e)?;
+    Ok(cmd)
+}
+
 #[tauri::command]
-pub fn player_action(app: AppHandle, state: State<AppState>, id: String, action: String, name: String, reason: String) -> R<()> {
-    if action != "whitelist_on" && action != "whitelist_off" && !pcm_core::players::valid_name(&name) {
+pub fn player_action(app: AppHandle, id: String, action: String, name: String, reason: String, minutes: Option<u32>) -> R<()> {
+    do_player_action(&app, &id, &action, &name, &reason, minutes.unwrap_or(60)).map(|_| ())
+}
+
+#[derive(Serialize)]
+pub struct BulkResult {
+    ok: usize,
+    errors: Vec<String>,
+}
+
+/// То же действие (или своя кнопка, `action = "custom:<номер>"`) для нескольких игроков.
+#[tauri::command]
+pub fn players_bulk(app: AppHandle, id: String, action: String, names: Vec<String>, arg: String, minutes: Option<u32>) -> R<BulkResult> {
+    let state = app.state::<AppState>();
+    let s = server_of(&state, &id)?;
+    let mut r = BulkResult { ok: 0, errors: vec![] };
+    for n in names.iter().take(200) {
+        let res = if let Some(i) = action.strip_prefix("custom:") {
+            let b = i.parse::<usize>().ok().and_then(|i| s.player_buttons.get(i)).ok_or("кнопка не найдена")?;
+            pcm_core::players::custom_command(&b.command, n).and_then(|cmd| {
+                state.pm.system(&id, format!("> {cmd}"));
+                crate::social::audit(&app, &id, &cmd, "console");
+                state.pm.send(&id, &cmd).map_err(|x| x.to_string())
+            })
+        } else {
+            do_player_action(&app, &id, &action, n, &arg, minutes.unwrap_or(60)).map(|_| ())
+        };
+        match res {
+            Ok(()) => r.ok += 1,
+            Err(x) => r.errors.push(format!("{n}: {x}")),
+        }
+    }
+    Ok(r)
+}
+
+#[derive(Serialize)]
+pub struct PlayerCard {
+    name: String,
+    online: bool,
+    rec: pcm_core::players::PlayerRec,
+    note: String,
+    tempban: Option<pcm_core::players::TempBan>,
+    /// другие ники с теми же IP
+    alts: Vec<String>,
+    chat: Vec<pcm_core::players::ChatLine>,
+    audit: Vec<pcm_core::players::AuditLine>,
+    reports: Vec<pcm_core::reports::Report>,
+    live: Option<pcm_core::players::Live>,
+    uuid: String,
+}
+
+/// Карточка игрока: история, заметка, его репорты, а если он онлайн — здоровье, место, инвентарь.
+#[tauri::command]
+pub async fn player_card(app: AppHandle, id: String, name: String) -> R<PlayerCard> {
+    bg(move || {
+        if !pcm_core::players::valid_name(&name) {
+            return Err("недопустимое имя игрока".into());
+        }
+        let state = app.state::<AppState>();
+        let s = server_of(&state, &id)?;
+        let online = state.pm.status(&id).players.iter().any(|p| p.eq_ignore_ascii_case(&name));
+        let low = name.to_lowercase();
+        let (rec, note, tempban, alts, chat, audit) = crate::social::with_db(&app, &id, |db| {
+            let rec = db.players.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()).unwrap_or_default();
+            let alts: Vec<String> = db
+                .shared_ips()
+                .into_iter()
+                .filter(|(_, ns)| ns.iter().any(|n| n.eq_ignore_ascii_case(&name)))
+                .flat_map(|(_, ns)| ns)
+                .filter(|n| !n.eq_ignore_ascii_case(&name))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            (
+                rec,
+                db.notes.get(&low).cloned().unwrap_or_default(),
+                db.tempbans.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()),
+                alts,
+                db.chat.iter().rev().filter(|c| c.name.eq_ignore_ascii_case(&name)).take(60).cloned().collect::<Vec<_>>(),
+                db.audit.iter().rev().filter(|a| a.cmd.to_lowercase().split_whitespace().any(|w| w == low)).take(40).cloned().collect::<Vec<_>>(),
+            )
+        });
+        let reports = pcm_core::reports::list(&s.dir()).into_iter().filter(|r| r.player.eq_ignore_ascii_case(&name)).collect();
+        let live = if online {
+            state
+                .pm
+                .query(&id, &format!("data get entity {name}"), r"has the following entity data|No entity was found", Duration::from_millis(2500))
+                .ok()
+                .and_then(|lines| lines.into_iter().find(|l| l.contains("has the following entity data")))
+                .map(|l| pcm_core::players::parse_entity(&l))
+        } else {
+            None
+        };
+        let uuid = pcm_core::players::lists(&s.dir()).known.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()).unwrap_or_default();
+        Ok(PlayerCard { name, online, rec, note, tempban, alts, chat, audit, reports, live, uuid })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn player_note(app: AppHandle, id: String, name: String, text: String) -> R<()> {
+    if !pcm_core::players::valid_name(&name) {
         return Err("недопустимое имя игрока".into());
     }
-    let reason: String = reason.chars().filter(|c| !c.is_control()).take(120).collect();
-    let cmd = match action.as_str() {
-        "op" => format!("op {name}"),
-        "deop" => format!("deop {name}"),
-        "kick" => format!("kick {name} {reason}").trim().to_string(),
-        "ban" => format!("ban {name} {reason}").trim().to_string(),
-        "pardon" => format!("pardon {name}"),
-        "whitelist_add" => format!("whitelist add {name}"),
-        "whitelist_remove" => format!("whitelist remove {name}"),
-        "whitelist_on" => "whitelist on".into(),
-        "whitelist_off" => "whitelist off".into(),
-        _ => return Err("неизвестное действие".into()),
-    };
-    state.pm.system(&id, format!("> {cmd}"));
-    crate::social::audit(&app, &id, &cmd, "console");
-    state.pm.send(&id, &cmd).map_err(e)
+    let text: String = text.chars().take(2000).collect();
+    crate::social::with_db(&app, &id, |db| {
+        if text.trim().is_empty() {
+            db.notes.remove(&name.to_lowercase());
+        } else {
+            db.notes.insert(name.to_lowercase(), text);
+        }
+    });
+    crate::social::mark_dirty(&app, &id);
+    Ok(())
+}
+
+/// Отклонить заявку на вход (убрать из списка).
+#[tauri::command]
+pub fn player_request_drop(app: AppHandle, id: String, name: String) {
+    crate::social::with_db(&app, &id, |db| db.drop_request(&name));
+    crate::social::mark_dirty(&app, &id);
 }
 
 /// Проверка уведомлений: тестовое сообщение во все каналы; для Telegram — ещё и имя бота.

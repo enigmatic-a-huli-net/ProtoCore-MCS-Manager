@@ -10,6 +10,7 @@
 
 mod bisect_run;
 mod commands;
+mod proot;
 mod netmon;
 mod scheduler;
 mod social;
@@ -90,6 +91,7 @@ fn main() {
         .manage(scheduler::Sched::default())
         .manage(netmon::NetMon::default())
         .manage(social::Social::default())
+        .manage(proot::Proot::default())
         .manage(bisect_run::BisectState::default())
         .manage(AppState {
             paths,
@@ -144,6 +146,14 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            proot::proot_view,
+            proot::proot_ask,
+            proot::proot_decide,
+            proot::proot_stop,
+            proot::proot_reset,
+            proot::proot_models,
+            proot::proot_save_settings,
+            proot::proot_test,
             commands::get_state,
             commands::save_settings,
             commands::get_branding,
@@ -235,6 +245,10 @@ fn main() {
             commands::report_delete,
             commands::report_image,
             commands::player_action,
+            commands::players_bulk,
+            commands::player_card,
+            commands::player_note,
+            commands::player_request_drop,
             commands::notify_test,
             commands::modpack_import,
             commands::modpack_export,
